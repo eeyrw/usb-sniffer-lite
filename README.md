@@ -104,6 +104,50 @@ sudo udevadm trigger
 See [`tools/README.md`](tools/README.md) for details. The udev rule gives
 non-root access to the VID/PID `6666:6610` device on Linux.
 
+## Measured Throughput
+
+Measured on a real RP2040 board with the protocol v3 firmware, using the real USB
+bulk IN path and the PC-side Python receiver. The capture buffer was filled over
+SWD with 2000 synthetic 64-byte DATA0 records (134,025 encoded stream bytes;
+134,383 USB bytes including response/chunk framing), then dumped repeatedly with
+different chunk sizes and pipeline windows (medians of 10 runs):
+
+| chunk size | window | median time | protocol throughput | USB byte throughput |
+|---:|---:|---:|---:|---:|
+| 4096 | 4 | 171.2 ms | 0.783 MB/s | 0.785 MB/s |
+| 2048 | 4 | 167.5 ms | 0.800 MB/s | 0.804 MB/s |
+| 1024 | 4 | 194.6 ms | 0.689 MB/s | 0.695 MB/s |
+| 4096 | 1 | 235.3 ms | 0.570 MB/s | 0.571 MB/s |
+| 4096 | 8 | 171.2 ms | 0.783 MB/s | 0.785 MB/s |
+
+Python decoding took about 26 ms per 134 KB run. Excluding that host-side
+decoding overhead, the firmware + USB path sustained roughly **0.93 MB/s** of
+USB payload, about **76%** of the Full-Speed bulk theoretical maximum of
+1.216 MB/s (19 x 64-byte packets per 1 ms frame). The window=4 pipeline gives
+about a 40% improvement over window=1; window=8 does not improve further. This
+measures the dump/stream output path (the same path used after a capture); the
+PIO capture input path itself was not measured with a target USB device attached.
+
+## OpenOCD Notes
+
+With the Raspberry Pi Debug Probe and RP2040 OpenOCD config, core 1 can be left
+halted in the boot ROM across a debugger soft reset. The firmware therefore calls
+`multicore_reset_core1()` before `multicore_launch_core1()`. For flashing/debugging
+without disturbing core 1, the working OpenOCD flow is:
+
+```sh
+openocd -f interface/cmsis-dap.cfg \
+  -c "adapter speed 2000" -c "set USE_CORE 0" -f target/rp2040.cfg \
+  -c "init" -c "reset halt" \
+  -c "program build/usb_sniffer_lite.elf verify" \
+  -c "reset run" -c "shutdown"
+```
+
+A bare OpenOCD `reset run` on a running RP2040 can report a HardFault/lockup
+because RP2040 system resets and core 1/debug state require an explicit halt/reset
+sequence. Prefer the flash flow above or a `reset halt` followed by releasing
+core 1 before core 0.
+
 ## Settings
 
 The following settings are supported (opcodes in 8-byte bulk OUT command frames):

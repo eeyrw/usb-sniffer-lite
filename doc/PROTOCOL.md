@@ -250,3 +250,13 @@ size relative to decoded packets:
   idle/polling traffic; a continuously saturated 12 Mbit/s bus cannot be streamed
   losslessly in real time over a 12 Mbit/s device link without buffering or
   dropping.
+
+Measured throughput on real RP2040 hardware with the protocol v3 firmware and the
+Python receiver, dumping 2000 synthetic 64-byte DATA0 records (134,025 encoded
+stream bytes): 0.80 MB/s protocol payload (0.804 MB/s raw USB bytes) at
+`chunk=2048, window=4` (167.5 ms median), versus 0.57 MB/s at `window=1`. After
+subtracting ~26 ms of host Python decoding per run, the firmware + USB path
+sustains about 0.93 MB/s of USB payload, roughly 76% of the 1.216 MB/s
+Full-Speed bulk theoretical limit. The dump/stream path is the output bottleneck
+after capture; the PIO capture input path was not measured with a target USB
+device attached.
