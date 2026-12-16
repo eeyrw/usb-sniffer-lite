@@ -15,6 +15,7 @@
 /*- Prototypes --------------------------------------------------------------*/
 void usb_hw_init(void);
 void usb_attach(void);
+void usb_reset_endpoints(void);
 void usb_detach(void);
 void usb_configure_endpoint(usb_endpoint_descriptor_t *ep_desc);
 bool usb_endpoint_configured(int ep, int dir);

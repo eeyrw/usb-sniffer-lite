@@ -5,39 +5,19 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdalign.h>
-#include "rp2040.h"
+#include "hardware/address_mapped.h"
+#include "hardware/resets.h"
+#include "hardware/structs/usb.h"
 #include "utils.h"
 #include "usb.h"
 #include "usb_std.h"
 #include "usb_descriptors.h"
 
 /*- Definitions -------------------------------------------------------------*/
-#define USB_DPRAM_SIZE         4096
-#define USB_DPRAM              ((usb_dpram_t *)USBCTRL_DPRAM_BASE)
 #define USB_DPRAM_FIXED_SIZE   0x100
 #define USB_DPRAM_BUF_OFFSET   (USB_DPRAM_FIXED_SIZE + USB_CTRL_EP_SIZE*2)
 
 /*- Types -------------------------------------------------------------------*/
-typedef struct
-{
-  __IOM uint8_t SETUP[8];
-
-  struct // Starts with EP1
-  {
-    __IOM uint32_t IN;
-    __IOM uint32_t OUT;
-  } EP_CTRL[USB_EP_NUM-1];
-
-  struct // Starts with EP0
-  {
-    __IOM uint32_t IN;
-    __IOM uint32_t OUT;
-  } EP_BUF_CTRL[USB_EP_NUM];
-
-  __IOM uint8_t EP0_BUF[USB_CTRL_EP_SIZE];
-  __IOM uint8_t DUMMY[USB_CTRL_EP_SIZE];
-} usb_dpram_t;
-
 typedef struct
 {
   int      in_pid;
@@ -45,6 +25,7 @@ typedef struct
   int      out_pid;
   volatile uint8_t *out_buf;
   uint8_t  *out_data;
+  int      out_max;
 } usb_ep_t;
 
 /*- Variables ---------------------------------------------------------------*/
@@ -53,32 +34,24 @@ static usb_ep_t usb_ep[USB_EP_NUM];
 static void (*usb_control_recv_callback)(uint8_t *data, int size);
 
 /*- Prototypes --------------------------------------------------------------*/
-static void usb_reset_endpoints(void);
+
 
 /*- Implementations ---------------------------------------------------------*/
 
 //-----------------------------------------------------------------------------
 void usb_hw_init(void)
 {
-  RESETS_CLR->RESET = RESETS_RESET_usbctrl_Msk;
-  while (0 == RESETS->RESET_DONE_b.usbctrl);
+  reset_block_mask(RESETS_RESET_USBCTRL_BITS);
+  unreset_block_mask_wait_blocking(RESETS_RESET_USBCTRL_BITS);
 
-  memset(USBCTRL_DPRAM, 0, USB_DPRAM_SIZE);
+  memset((void *)usb_dpram, 0, USB_DPRAM_SIZE);
 
-  USBCTRL_REGS->USB_MUXING = USBCTRL_REGS_USB_MUXING_TO_PHY_Msk |
-      USBCTRL_REGS_USB_MUXING_SOFTCON_Msk;
-
-  USBCTRL_REGS->USB_PWR = USBCTRL_REGS_USB_PWR_VBUS_DETECT_Msk |
-      USBCTRL_REGS_USB_PWR_VBUS_DETECT_OVERRIDE_EN_Msk;
-
-  USBCTRL_REGS->MAIN_CTRL = USBCTRL_REGS_MAIN_CTRL_CONTROLLER_EN_Msk;
-
-  USBCTRL_REGS->SIE_CTRL = USBCTRL_REGS_SIE_CTRL_EP0_INT_1BUF_Msk;
-
-  USBCTRL_REGS->ADDR_ENDP = 0;
-
-  USBCTRL_REGS->INTE = USBCTRL_REGS_INTE_BUFF_STATUS_Msk |
-      USBCTRL_REGS_INTE_SETUP_REQ_Msk | USBCTRL_REGS_INTE_BUS_RESET_Msk;
+  usb_hw->muxing = USB_USB_MUXING_TO_PHY_BITS | USB_USB_MUXING_SOFTCON_BITS;
+  usb_hw->pwr = USB_USB_PWR_VBUS_DETECT_BITS | USB_USB_PWR_VBUS_DETECT_OVERRIDE_EN_BITS;
+  usb_hw->main_ctrl = USB_MAIN_CTRL_CONTROLLER_EN_BITS;
+  usb_hw->sie_ctrl = USB_SIE_CTRL_EP0_INT_1BUF_BITS;
+  usb_hw->dev_addr_ctrl = 0;
+  usb_hw->inte = USB_INTE_BUFF_STATUS_BITS | USB_INTE_SETUP_REQ_BITS | USB_INTE_BUS_RESET_BITS;
 
   usb_reset_endpoints();
 
@@ -88,27 +61,36 @@ void usb_hw_init(void)
 //-----------------------------------------------------------------------------
 void usb_attach(void)
 {
-  USBCTRL_REGS_SET->SIE_CTRL = USBCTRL_REGS_SIE_CTRL_PULLUP_EN_Msk;
+  hw_set_bits(&usb_hw->sie_ctrl, USB_SIE_CTRL_PULLUP_EN_BITS);
 }
 
 //-----------------------------------------------------------------------------
 void usb_detach(void)
 {
-  USBCTRL_REGS_CLR->SIE_CTRL = USBCTRL_REGS_SIE_CTRL_PULLUP_EN_Msk;
+  hw_clear_bits(&usb_hw->sie_ctrl, USB_SIE_CTRL_PULLUP_EN_BITS);
 }
 
 //-----------------------------------------------------------------------------
-static void usb_reset_endpoints(void)
+void usb_reset_endpoints(void)
 {
   for (int i = 0; i < USB_EP_NUM-1; i++)
   {
-    USB_DPRAM->EP_CTRL[i].IN  = 0;
-    USB_DPRAM->EP_CTRL[i].OUT = 0;
+    usb_dpram->ep_ctrl[i].in  = 0;
+    usb_dpram->ep_ctrl[i].out = 0;
+  }
+
+  for (int i = 0; i < USB_EP_NUM; i++)
+  {
+    usb_dpram->ep_buf_ctrl[i].in  = 0;
+    usb_dpram->ep_buf_ctrl[i].out = 0;
   }
 
   memset(&usb_ep, 0, sizeof(usb_ep));
 
   usb_ep_buf_ptr = USB_DPRAM_BUF_OFFSET;
+
+  usb_ep[0].in_buf  = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + USB_DPRAM_FIXED_SIZE);
+  usb_ep[0].out_buf = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + USB_DPRAM_FIXED_SIZE);
 }
 
 //-----------------------------------------------------------------------------
@@ -120,6 +102,9 @@ void usb_configure_endpoint(usb_endpoint_descriptor_t *desc)
   dir = desc->bEndpointAddress & USB_DIRECTION_MASK;
   type = desc->bmAttributes & 0x03;
   size = desc->wMaxPacketSize & 0x3ff;
+
+  if (ep < 1 || ep >= USB_EP_NUM)
+    return;
 
   if (size <= 64)
     size = 64;
@@ -136,19 +121,19 @@ void usb_configure_endpoint(usb_endpoint_descriptor_t *desc)
   {
     usb_ep[ep].in_buf = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + usb_ep_buf_ptr);
 
-    USB_DPRAM->EP_CTRL[ep-1].IN = USBCTRL_DPRAM_EP1_IN_CONTROL_ENABLE_Msk |
-        USBCTRL_DPRAM_EP1_IN_CONTROL_INTERRUPT_PER_BUFF_Msk |
-        (type << USBCTRL_DPRAM_EP1_IN_CONTROL_ENDPOINT_TYPE_Pos) |
-        (usb_ep_buf_ptr << USBCTRL_DPRAM_EP1_IN_CONTROL_BUFFER_ADDRESS_Pos);
+    usb_dpram->ep_ctrl[ep-1].in = EP_CTRL_ENABLE_BITS |
+        EP_CTRL_INTERRUPT_PER_BUFFER |
+        (type << EP_CTRL_BUFFER_TYPE_LSB) |
+        usb_ep_buf_ptr;
   }
   else
   {
     usb_ep[ep].out_buf = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + usb_ep_buf_ptr);
 
-    USB_DPRAM->EP_CTRL[ep-1].OUT = USBCTRL_DPRAM_EP1_OUT_CONTROL_ENABLE_Msk |
-        USBCTRL_DPRAM_EP1_OUT_CONTROL_INTERRUPT_PER_BUFF_Msk |
-        (type << USBCTRL_DPRAM_EP1_OUT_CONTROL_ENDPOINT_TYPE_Pos) |
-        (usb_ep_buf_ptr << USBCTRL_DPRAM_EP1_OUT_CONTROL_BUFFER_ADDRESS_Pos);
+    usb_dpram->ep_ctrl[ep-1].out = EP_CTRL_ENABLE_BITS |
+        EP_CTRL_INTERRUPT_PER_BUFFER |
+        (type << EP_CTRL_BUFFER_TYPE_LSB) |
+        usb_ep_buf_ptr;
   }
 
   usb_ep_buf_ptr += size;
@@ -157,78 +142,90 @@ void usb_configure_endpoint(usb_endpoint_descriptor_t *desc)
 //-----------------------------------------------------------------------------
 bool usb_endpoint_configured(int ep, int dir)
 {
+  if (ep <= 0 || ep >= USB_EP_NUM)
+    return false;
+
   if (USB_IN_ENDPOINT == dir)
-    return (USB_DPRAM->EP_CTRL[ep-1].IN & USBCTRL_DPRAM_EP1_IN_CONTROL_ENABLE_Msk) != 0;
+    return (usb_dpram->ep_ctrl[ep-1].in & EP_CTRL_ENABLE_BITS) != 0;
   else
-    return (USB_DPRAM->EP_CTRL[ep-1].OUT & USBCTRL_DPRAM_EP1_OUT_CONTROL_ENABLE_Msk) != 0;
+    return (usb_dpram->ep_ctrl[ep-1].out & EP_CTRL_ENABLE_BITS) != 0;
 }
 
 //-----------------------------------------------------------------------------
 int usb_endpoint_get_status(int ep, int dir)
 {
+  if (ep <= 0 || ep >= USB_EP_NUM)
+    return 0;
+
   if (USB_IN_ENDPOINT == dir)
-    return (USB_DPRAM->EP_BUF_CTRL[ep].IN & USBCTRL_DPRAM_EP0_IN_BUFFER_CONTROL_STALL_Msk) != 0;
+    return (usb_dpram->ep_buf_ctrl[ep].in & USB_BUF_CTRL_STALL) != 0;
   else
-    return (USB_DPRAM->EP_BUF_CTRL[ep].OUT & USBCTRL_DPRAM_EP0_OUT_BUFFER_CONTROL_STALL_Msk) != 0;
+    return (usb_dpram->ep_buf_ctrl[ep].out & USB_BUF_CTRL_STALL) != 0;
 }
 
 //-----------------------------------------------------------------------------
 void usb_endpoint_set_feature(int ep, int dir)
 {
+  if (ep <= 0 || ep >= USB_EP_NUM)
+    return;
+
   if (USB_IN_ENDPOINT == dir)
-    USB_DPRAM->EP_BUF_CTRL[ep].IN = USBCTRL_DPRAM_EP0_IN_BUFFER_CONTROL_STALL_Msk;
+    usb_dpram->ep_buf_ctrl[ep].in = USB_BUF_CTRL_STALL;
   else
-    USB_DPRAM->EP_BUF_CTRL[ep].OUT = USBCTRL_DPRAM_EP0_OUT_BUFFER_CONTROL_STALL_Msk;
+    usb_dpram->ep_buf_ctrl[ep].out = USB_BUF_CTRL_STALL;
 }
 
 //-----------------------------------------------------------------------------
 void usb_endpoint_clear_feature(int ep, int dir)
 {
+  if (ep <= 0 || ep >= USB_EP_NUM)
+    return;
+
   if (USB_IN_ENDPOINT == dir)
   {
     usb_ep[ep].in_pid = 0;
-    USB_DPRAM->EP_BUF_CTRL[ep].IN &= ~USBCTRL_DPRAM_EP0_IN_BUFFER_CONTROL_STALL_Msk;
+    usb_dpram->ep_buf_ctrl[ep].in &= ~USB_BUF_CTRL_STALL;
   }
   else
   {
-    usb_ep[0].out_pid = 0;
-    USB_DPRAM->EP_BUF_CTRL[ep].OUT &= ~USBCTRL_DPRAM_EP0_OUT_BUFFER_CONTROL_STALL_Msk;
+    usb_ep[ep].out_pid = 0;
+    usb_dpram->ep_buf_ctrl[ep].out &= ~USB_BUF_CTRL_STALL;
   }
 }
 
 //-----------------------------------------------------------------------------
 void usb_set_address(int address)
 {
-  USBCTRL_REGS->ADDR_ENDP = address;
+  usb_hw->dev_addr_ctrl = address;
 }
 
 //-----------------------------------------------------------------------------
 static void usb_start_in_transfer(int ep, int size)
 {
-  uint32_t v = size | USBCTRL_DPRAM_EP0_IN_BUFFER_CONTROL_FULL_0_Msk |
-      (usb_ep[ep].in_pid ? USBCTRL_DPRAM_EP0_IN_BUFFER_CONTROL_PID_0_Msk : 0);
+  uint32_t v = size | USB_BUF_CTRL_FULL |
+      (usb_ep[ep].in_pid ? USB_BUF_CTRL_DATA1_PID : 0);
   usb_ep[ep].in_pid ^= 1;
 
-  USB_DPRAM->EP_BUF_CTRL[ep].IN = v;
+  usb_dpram->ep_buf_ctrl[ep].in = v;
   asm("nop");
   asm("nop");
   asm("nop");
   asm("nop");
-  USB_DPRAM->EP_BUF_CTRL[ep].IN = v | USBCTRL_DPRAM_EP0_IN_BUFFER_CONTROL_AVAILABLE_0_Msk;
+  usb_dpram->ep_buf_ctrl[ep].in = v | USB_BUF_CTRL_AVAIL;
 }
 
 //-----------------------------------------------------------------------------
 static void usb_start_out_transfer(int ep, int size)
 {
-  uint32_t v = size | (usb_ep[ep].out_pid ? USBCTRL_DPRAM_EP0_OUT_BUFFER_CONTROL_PID_0_Msk : 0);
+  uint32_t v = size | (usb_ep[ep].out_pid ? USB_BUF_CTRL_DATA1_PID : 0);
   usb_ep[ep].out_pid ^= 1;
 
-  USB_DPRAM->EP_BUF_CTRL[ep].OUT = v;
+  usb_dpram->ep_buf_ctrl[ep].out = v;
   asm("nop");
   asm("nop");
   asm("nop");
   asm("nop");
-  USB_DPRAM->EP_BUF_CTRL[ep].OUT = v | USBCTRL_DPRAM_EP0_OUT_BUFFER_CONTROL_AVAILABLE_0_Msk;
+  usb_dpram->ep_buf_ctrl[ep].out = v | USB_BUF_CTRL_AVAIL;
 }
 
 //-----------------------------------------------------------------------------
@@ -244,6 +241,7 @@ void usb_send(int ep, uint8_t *data, int size)
 void usb_recv(int ep, uint8_t *data, int size)
 {
   usb_ep[ep].out_data = data;
+  usb_ep[ep].out_max  = size;
   usb_start_out_transfer(ep, size);
 }
 
@@ -252,15 +250,16 @@ void usb_control_send_zlp(void)
 {
   usb_start_in_transfer(0, 0);
 
-  while (0 == (USBCTRL_REGS->BUFF_STATUS & USBCTRL_REGS_BUFF_STATUS_EP0_IN_Msk));
-  USBCTRL_REGS->BUFF_STATUS = USBCTRL_REGS_BUFF_STATUS_EP0_IN_Msk;
+  while (0 == (usb_hw->buf_status & USB_BUFF_STATUS_EP0_IN_BITS));
+  usb_hw->buf_status = USB_BUFF_STATUS_EP0_IN_BITS;
 }
 
 //-----------------------------------------------------------------------------
 void usb_control_stall(void)
 {
-  USBCTRL_REGS->EP_STALL_ARM = USBCTRL_REGS_EP_STALL_ARM_EP0_IN_Msk;
-  USB_DPRAM->EP_BUF_CTRL[0].IN = USBCTRL_DPRAM_EP0_IN_BUFFER_CONTROL_STALL_Msk;
+  usb_hw->ep_stall_arm = USB_EP_STALL_ARM_EP0_IN_BITS | USB_EP_STALL_ARM_EP0_OUT_BITS;
+  usb_dpram->ep_buf_ctrl[0].in = USB_BUF_CTRL_STALL;
+  usb_dpram->ep_buf_ctrl[0].out = USB_BUF_CTRL_STALL;
 }
 
 //-----------------------------------------------------------------------------
@@ -275,8 +274,8 @@ void usb_control_send(uint8_t *data, int size)
 
     usb_start_in_transfer(0, transfer_size);
 
-    while (0 == (USBCTRL_REGS->BUFF_STATUS & USBCTRL_REGS_BUFF_STATUS_EP0_IN_Msk));
-    USBCTRL_REGS->BUFF_STATUS = USBCTRL_REGS_BUFF_STATUS_EP0_IN_Msk;
+    while (0 == (usb_hw->buf_status & USB_BUFF_STATUS_EP0_IN_BITS));
+    usb_hw->buf_status = USB_BUFF_STATUS_EP0_IN_BITS;
 
     size -= transfer_size;
     data += transfer_size;
@@ -296,40 +295,39 @@ void usb_control_recv(void (*callback)(uint8_t *data, int size))
 //-----------------------------------------------------------------------------
 void usb_task(void)
 {
-  uint32_t status = USBCTRL_REGS->INTS;
+  uint32_t status = usb_hw->ints;
   uint32_t flags;
 
-  if (status & USBCTRL_REGS_INTS_BUS_RESET_Msk)
+  if (status & USB_INTS_BUS_RESET_BITS)
   {
-    USBCTRL_REGS_CLR->SIE_STATUS = USBCTRL_REGS_SIE_STATUS_BUS_RESET_Msk;
-    USBCTRL_REGS->ADDR_ENDP = 0;
+    usb_hw->sie_status = USB_SIE_STATUS_BUS_RESET_BITS;
+    usb_hw->dev_addr_ctrl = 0;
 
     usb_reset_endpoints();
-
-    usb_ep[0].in_buf = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + USB_DPRAM_FIXED_SIZE);
-    usb_ep[0].out_buf = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + USB_DPRAM_FIXED_SIZE);
+    usb_std_bus_reset();
+    usb_configuration_callback(0);
   }
 
-  if (status & USBCTRL_REGS_INTS_SETUP_REQ_Msk)
+  if (status & USB_INTS_SETUP_REQ_BITS)
   {
-    usb_request_t *request = (usb_request_t *)USBCTRL_DPRAM;
+    usb_request_t *request = (usb_request_t *)usb_dpram->setup_packet;
 
     usb_ep[0].in_pid  = 1;
     usb_ep[0].out_pid = 1;
 
-    USBCTRL_REGS_CLR->SIE_STATUS = USBCTRL_REGS_SIE_STATUS_SETUP_REC_Msk;
+    usb_hw->sie_status = USB_SIE_STATUS_SETUP_REC_BITS;
 
     if (!usb_handle_standard_request(request))
       usb_control_stall();
   }
 
-  if (status & USBCTRL_REGS_INTS_BUFF_STATUS_Msk)
+  if (status & USB_INTS_BUFF_STATUS_BITS)
   {
-    status = USBCTRL_REGS->BUFF_STATUS;
+    status = usb_hw->buf_status;
 
-    if (status & USBCTRL_REGS_BUFF_STATUS_EP0_OUT_Msk)
+    if (status & USB_BUFF_STATUS_EP0_OUT_BITS)
     {
-      int size = USB_DPRAM->EP_BUF_CTRL[0].OUT & USBCTRL_DPRAM_EP0_OUT_BUFFER_CONTROL_LENGTH_0_Msk;
+      int size = usb_dpram->ep_buf_ctrl[0].out & USB_BUF_CTRL_LEN_MASK;
 
       if (usb_control_recv_callback)
       {
@@ -350,10 +348,17 @@ void usb_task(void)
 
       if (flags & 2) // OUT
       {
-        int size = USB_DPRAM->EP_BUF_CTRL[ep].OUT & USBCTRL_DPRAM_EP0_OUT_BUFFER_CONTROL_LENGTH_0_Msk;
+        int size = usb_dpram->ep_buf_ctrl[ep].out & USB_BUF_CTRL_LEN_MASK;
+        int copy = size;
 
-        for (int i = 0; i < size; i++)
-          usb_ep[ep].out_data[i] = usb_ep[ep].out_buf[i];
+        if (usb_ep[ep].out_data && copy > usb_ep[ep].out_max)
+          copy = usb_ep[ep].out_max;
+
+        if (usb_ep[ep].out_data)
+        {
+          for (int i = 0; i < copy; i++)
+            usb_ep[ep].out_data[i] = usb_ep[ep].out_buf[i];
+        }
 
         usb_recv_callback(ep, size);
       }
@@ -361,6 +366,6 @@ void usb_task(void)
       flags >>= 2;
     }
 
-    USBCTRL_REGS->BUFF_STATUS = status;
+    usb_hw->buf_status = status;
   }
 }

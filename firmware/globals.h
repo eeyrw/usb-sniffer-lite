@@ -61,31 +61,6 @@ enum
   CaptureLimitCount,
 };
 
-enum
-{
-  DisplayTime_First,
-  DisplayTime_Previous,
-  DisplayTime_SOF,
-  DisplayTime_Reset,
-  DisplayTimeCount,
-};
-
-enum
-{
-  DisplayData_None,
-  DisplayData_Limit16,
-  DisplayData_Limit64,
-  DisplayData_Full,
-  DisplayDataCount,
-};
-
-enum
-{
-  DisplayFold_Enabled,
-  DisplayFold_Disabled,
-  DisplayFoldCount,
-};
-
 /*- Variables ---------------------------------------------------------------*/
 extern uint32_t g_buffer[BUFFER_SIZE];
 extern buffer_info_t g_buffer_info;
@@ -93,9 +68,6 @@ extern buffer_info_t g_buffer_info;
 extern int g_capture_speed;
 extern int g_capture_trigger;
 extern int g_capture_limit;
-extern int g_display_time;
-extern int g_display_data;
-extern int g_display_fold;
 
 /*- Prototypes --------------------------------------------------------------*/
 void set_error(bool error);

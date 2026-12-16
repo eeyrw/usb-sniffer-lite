@@ -15,6 +15,7 @@ typedef void (*usb_ep_callback_t)(int size);
 
 /*- Variables ---------------------------------------------------------------*/
 static usb_ep_callback_t usb_ep_callbacks[USB_EP_NUM];
+static int usb_config = 0;
 
 /*- Implementations ---------------------------------------------------------*/
 
@@ -34,6 +35,12 @@ void usb_set_callback(int ep, void (*callback)(int size))
 }
 
 //-----------------------------------------------------------------------------
+void usb_std_bus_reset(void)
+{
+  usb_config = 0;
+}
+
+//-----------------------------------------------------------------------------
 WEAK bool usb_class_handle_request(usb_request_t *request)
 {
   (void)request;
@@ -43,8 +50,6 @@ WEAK bool usb_class_handle_request(usb_request_t *request)
 //-----------------------------------------------------------------------------
 bool usb_handle_standard_request(usb_request_t *request)
 {
-  static int usb_config = 0;
-
   switch ((request->bRequest << 8) | request->bmRequestType)
   {
     case USB_CMD(IN, DEVICE, STANDARD, GET_DESCRIPTOR):
@@ -112,16 +117,19 @@ bool usb_handle_standard_request(usb_request_t *request)
 
     case USB_CMD(OUT, DEVICE, STANDARD, SET_CONFIGURATION):
     {
-      usb_config = request->wValue;
+      if (request->wValue > 1)
+        return false;
 
       usb_control_send_zlp();
+      usb_reset_endpoints();
+      usb_config = request->wValue;
 
       if (usb_config)
       {
         int size = usb_configuration_hierarchy.configuration.wTotalLength;
         usb_descriptor_header_t *desc = (usb_descriptor_header_t *)&usb_configuration_hierarchy;
 
-        while (size)
+        while (size > 0 && desc->bLength > 0 && desc->bLength <= size)
         {
           if (USB_ENDPOINT_DESCRIPTOR == desc->bDescriptorType)
             usb_configure_endpoint((usb_endpoint_descriptor_t *)desc);
@@ -129,9 +137,9 @@ bool usb_handle_standard_request(usb_request_t *request)
           size -= desc->bLength;
           desc = (usb_descriptor_header_t *)((uint8_t *)desc + desc->bLength);
         }
-
-        usb_configuration_callback(usb_config);
       }
+
+      usb_configuration_callback(usb_config);
     } break;
 
     case USB_CMD(IN, DEVICE, STANDARD, GET_CONFIGURATION):
@@ -153,7 +161,11 @@ bool usb_handle_standard_request(usb_request_t *request)
       int dir = request->wIndex & USB_DIRECTION_MASK;
       uint16_t status = 0;
 
-      if (usb_endpoint_configured(ep, dir))
+      if (ep == 0)
+      {
+        usb_control_send((uint8_t *)&status, sizeof(status));
+      }
+      else if (usb_endpoint_configured(ep, dir))
       {
         status = usb_endpoint_get_status(ep, dir);
         usb_control_send((uint8_t *)&status, sizeof(status));
@@ -214,6 +226,24 @@ bool usb_handle_standard_request(usb_request_t *request)
       {
         return false;
       }
+    } break;
+
+    case USB_CMD(IN, INTERFACE, STANDARD, GET_INTERFACE):
+    {
+      uint8_t alt = 0;
+
+      if (request->wIndex != 0)
+        return false;
+
+      usb_control_send(&alt, sizeof(alt));
+    } break;
+
+    case USB_CMD(OUT, INTERFACE, STANDARD, SET_INTERFACE):
+    {
+      if (request->wIndex != 0 || request->wValue != 0)
+        return false;
+
+      usb_control_send_zlp();
     } break;
 
     default:

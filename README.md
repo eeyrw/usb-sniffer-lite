@@ -3,21 +3,40 @@
 This is a simple USB sniffer based on a Raspberry Pi RP2040. It supports Low Speed and
 Full Speed modes.
 
-The firmware presents itself as a virtual COM-port (VCP), so no additional software
-is necessary and it is compatible with all operating systems.
+The firmware presents itself as a vendor-specific USB device (not a CDC/VCP serial
+port) with a 64-byte bulk IN endpoint (`0x81`) for the raw packet stream and a
+64-byte bulk OUT endpoint (`0x02`) for single-byte commands. A compact binary
+protocol is described in [doc/PROTOCOL.md](doc/PROTOCOL.md). No text formatting is
+done on the device; captured USB packets are sent to the PC for analysis.
 
-Here are a couple of example capture logs for the [enumeration](doc/usb_fs_enumeration.txt)
-and a regular [data transfer](doc/usb_fs_data.txt).
+The firmware is built with official pico-sdk 2.3.1 (tracked as a git submodule at
+`third_party/pico-sdk`). Boot RP2040 into the BootROM mode and copy the generated
+UF2 file (`build/usb_sniffer_lite.uf2`) to the drive.
 
-The compiled binary is available [here](bin/UsbSnifferLite.uf2). Boot RP2040 into
-the BootROM mode and copy the UF2 file to the drive.
+The old text-mode example logs are still in [doc/usb_fs_enumeration.txt](doc/usb_fs_enumeration.txt)
+and [doc/usb_fs_data.txt](doc/usb_fs_data.txt). They document the capture behavior,
+but current firmware outputs the binary stream described in
+[doc/PROTOCOL.md](doc/PROTOCOL.md).
 
-This sniffer has no packet decoding capabilities, but there is an excellent online
-[USB Descriptor and Request Parser](https://eleccelerator.com/usbdescreqparser/)
-that is very helpful with decoding of the standard descriptors and requests.
+## Building
 
-The compiled binary needs to have CRC value updated to be recognized by the RP2040.
-This can be done using [this](https://github.com/ataradov/tools/tree/master/bin2uf2) tool.
+Requirements: `arm-none-eabi-gcc`, CMake, Ninja or Make, Python 3.
+
+```sh
+git submodule update --init --depth 1
+cmake -S . -B build -G Ninja
+cmake --build build
+```
+
+Outputs are written to `build/`:
+
+* `usb_sniffer_lite.uf2` — flashable firmware
+* `usb_sniffer_lite.elf` — ELF with debug symbols
+* `usb_sniffer_lite.bin` / `usb_sniffer_lite.hex` — raw images
+
+The system clock is intentionally kept at 120 MHz even though pico-sdk/RP2040
+also supports higher clocks (133/200 MHz): the PIO capture program uses exactly
+10 PIO cycles per USB bit, which requires an exact 120 MHz PIO clock.
 
 ## Hardware Connections
 
@@ -40,8 +59,8 @@ took less than 10 minutes to make. Feel free to make it prettier.
 
 ![USB Cable](doc/cable.jpg)
 
-[Here](doc/Hardware.md) are some pictures of a cleaner version based on
-the [custom breakout board](https://github.com/ataradov/breakout-boards/tree/master/rp2040).
+[Here](doc/Hardware.md) are some pictures of a cleaner version based on the
+[custom breakout board](https://github.com/ataradov/breakout-boards/tree/master/rp2040).
 
 Trigger input is internally pulled up and the active level is low. When trigger is
 enabled in the settings, the capture would pause until the trigger pin is pulled low.
@@ -64,34 +83,24 @@ Schematics and Gerber files are available in the [hardware](hardware/) directory
 
 ## Settings
 
-The following settings are supported:
+The following settings are supported (command bytes over bulk OUT):
 
-* Capture speed (e) -- Low / Full
-* Capture trigger (g) -- Enabled / Disabled
-* Capture limit (l) -- 100/200/500/1000/2000/5000/10000 packets / Unlimited
-* Time display format (t) -- Relative to the first packet / previous packet / SOF / bus reset
-* Data display format (a) -- Full / Limit to 16 bytes / Limit to 64 bytes / Do not display data
-* Fold empty frames (f) -- Enabled / Disabled
+* Capture speed (`e`) -- Low / Full
+* Capture trigger (`g`) -- Enabled / Disabled
+* Capture limit (`l`) -- 100/200/500/1000/2000/5000/10000 packets / Unlimited
 
 A frame is delimited by the SOF packet in the Full Speed mode or by a keep-alive signal in
-the Low Speed mode.
-
-An empty frame is a frame that contains no packets other than IN/NAK and contains no packets
-with errors detected. Folding of the empty frames shortens the displayed information by
-combining consecutive empty frames into one entry, since they don't carry useful information,
-but happen very often in a typical USB transaction.
+the Low Speed mode. Folding/display options are done on the PC side because the
+device sends the raw packet stream.
 
 ## Commands
 
-The following commands are supported:
+The following single-byte commands are supported over the bulk OUT endpoint:
 
-* Print the help message (h)
-* Display current buffer (b)
-* Start capture (s)
-* Stop capture (p)
+* Print device/protocol info (`i` or `h`) -- returns a binary Info record
+* Display the current buffer (`b`) -- streams buffered records + Summary
+* Start capture (`s`) -- waits for trigger if enabled, captures, streams records + Summary
+* Stop capture (`p`) -- stops a pending trigger wait or an active capture
 
-Once capture is started and the trigger condition is met, the sniffer captures the specified
-number of packets. After the capture is done, the buffer is displayed using current settings.
-
-The display settings may be adjusted without a new capture. Once the buffer is captured,
-it is stored in the memory and can be displayed again using a `b` command.
+See [doc/PROTOCOL.md](doc/PROTOCOL.md) for the binary record format, endpoint
+addresses and bandwidth considerations.

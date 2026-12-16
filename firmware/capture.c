@@ -6,25 +6,28 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
-#include "rp2040.h"
+#include "hardware/address_mapped.h"
+#include "hardware/resets.h"
+#include "hardware/structs/pio.h"
+#include "hardware/structs/sio.h"
+#include "hardware/structs/timer.h"
+#include "pico/multicore.h"
 #include "hal_gpio.h"
 #include "pio_asm.h"
 #include "capture.h"
-#include "display.h"
+#include "stream.h"
 #include "globals.h"
 
 /*- Definitions -------------------------------------------------------------*/
-#define CORE1_STACK_SIZE       512 // words
-
-// DP and DM can be any pins, but they must be consequitive and in that order
+// DP and DM can be any pins, but they must be consecutive and in that order
 #define DP_INDEX       10
 #define DM_INDEX       11
 #define START_INDEX    12
 
-HAL_GPIO_PIN(DP,       0, 10, pio0_10)
-HAL_GPIO_PIN(DM,       0, 11, pio0_11)
-HAL_GPIO_PIN(START,    0, 12, pio1_12) // Internal trigger from PIO1 to PIO0
-HAL_GPIO_PIN(TRIGGER,  0, 18, sio_18)
+HAL_GPIO_PIN(DP,       0, 10, GPIO_FUNC_PIO0)
+HAL_GPIO_PIN(DM,       0, 11, GPIO_FUNC_PIO0)
+HAL_GPIO_PIN(START,    0, 12, GPIO_FUNC_PIO1) // Internal trigger from PIO1 to PIO0
+HAL_GPIO_PIN(TRIGGER,  0, 18, GPIO_FUNC_SIO)
 
 /*- Constants ---------------------------------------------------------------*/
 static const uint16_t crc16_usb_tab[256] =
@@ -83,52 +86,6 @@ static const uint8_t crc5_usb_tab[256] =
   0x0d, 0x03, 0x11, 0x1f, 0x1c, 0x12, 0x00, 0x0e, 0x06, 0x08, 0x1a, 0x14, 0x17, 0x19, 0x0b, 0x05,
 };
 
-static const char *capture_speed_str[CaptureSpeedCount] =
-{
-  [CaptureSpeed_Low]  = "Low",
-  [CaptureSpeed_Full] = "Full",
-};
-
-static const char *capture_trigger_str[CaptureTriggerCount] =
-{
-  [CaptureTrigger_Enabled]  = "Enabled",
-  [CaptureTrigger_Disabled] = "Disabled",
-};
-
-static const char *capture_limit_str[CaptureLimitCount] =
-{
-  [CaptureLimit_100]       = "100 packets",
-  [CaptureLimit_200]       = "200 packets",
-  [CaptureLimit_500]       = "500 packets",
-  [CaptureLimit_1000]      = "1000 packets",
-  [CaptureLimit_2000]      = "2000 packets",
-  [CaptureLimit_5000]      = "5000 packets",
-  [CaptureLimit_10000]     = "10000 packets",
-  [CaptureLimit_Unlimited] = "Unlimited",
-};
-
-static const char *display_time_str[DisplayTimeCount] =
-{
-  [DisplayTime_First]    = "Relative to the first packet",
-  [DisplayTime_Previous] = "Relative to the previous packet",
-  [DisplayTime_SOF]      = "Relative to the SOF",
-  [DisplayTime_Reset]    = "Relative to the bus reset",
-};
-
-static const char *display_data_str[DisplayDataCount] =
-{
-  [DisplayData_Full]    = "Full",
-  [DisplayData_Limit16] = "Limit to 16 bytes",
-  [DisplayData_Limit64] = "Limit to 64 bytes",
-  [DisplayData_None]    = "Do not display data",
-};
-
-static const char *display_fold_str[DisplayFoldCount] =
-{
-  [DisplayFold_Enabled]  = "Enabled",
-  [DisplayFold_Disabled] = "Disabled",
-};
-
 /*- Variables ---------------------------------------------------------------*/
 uint32_t g_buffer[BUFFER_SIZE];
 buffer_info_t g_buffer_info;
@@ -136,9 +93,6 @@ buffer_info_t g_buffer_info;
 int g_capture_speed   = CaptureSpeed_Full;
 int g_capture_trigger = CaptureTrigger_Disabled;
 int g_capture_limit   = CaptureLimit_Unlimited;
-int g_display_time    = DisplayTime_SOF;
-int g_display_data    = DisplayData_Full;
-int g_display_fold    = DisplayFold_Enabled;
 
 static int g_rd_ptr    = 0;
 static int g_wr_ptr    = 0;
@@ -161,7 +115,7 @@ static uint16_t crc16_usb(uint8_t *data, int size)
 //-----------------------------------------------------------------------------
 static uint8_t crc5_usb(uint8_t *data, int size)
 {
-  uint8_t crc = 0xff;
+  uint8_t crc = 0x1f;
 
   for (int i = 0; i < size; i++)
     crc = crc5_usb_tab[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
@@ -268,6 +222,8 @@ static void process_packet(int size)
   if (out_size < 1)
   {
     error |= CAPTURE_ERROR_SIZE;
+    g_buffer[g_wr_ptr-2] = error;
+    handle_folding(-1, error);
     return;
   }
 
@@ -277,6 +233,8 @@ static void process_packet(int size)
   if (out_size < 2)
   {
     error |= CAPTURE_ERROR_SIZE;
+    g_buffer[g_wr_ptr-2] = error;
+    handle_folding(-1, error);
     return;
   }
 
@@ -290,7 +248,7 @@ static void process_packet(int size)
   {
     if (((pid == Pid_Split) && (out_size != 5)) || ((pid != Pid_Split) && (out_size != 4)))
       error |= CAPTURE_ERROR_SIZE;
-    else if (crc5_usb(&out_data[2], out_size-2) != 0x09)
+    else if (crc5_usb(&out_data[2], out_size-2) != 0x06)
       error |= CAPTURE_ERROR_CRC;
   }
   else if (pid == Pid_Data0 || pid == Pid_Data1 || pid == Pid_Data2 || pid == Pid_MData)
@@ -339,7 +297,7 @@ static void process_buffer(void)
 
     if (size > 0xffff)
     {
-      display_puts("Synchronization error. Check your speed setting.\r\n");
+      stream_event(StreamEvent_SyncError);
       out_count = 0;
       break;
     }
@@ -373,6 +331,12 @@ static void process_buffer(void)
     else
     {
       process_packet(size-1);
+
+      // At the end of a packet PIO pushes the remaining ISR bits even when
+      // they are empty (size % 31 == 0) or contain only the EOP bit
+      // (size % 31 == 1). Skip that extra word to stay synchronized.
+      if (size % 31 <= 1)
+        g_rd_ptr++;
     }
   }
 
@@ -380,7 +344,7 @@ static void process_buffer(void)
 }
 
 //-----------------------------------------------------------------------------
-static int capture_limit_value(void)
+int capture_limit_value(void)
 {
   if (g_capture_limit == CaptureLimit_100)
     return 100;
@@ -403,8 +367,8 @@ static int capture_limit_value(void)
 //-----------------------------------------------------------------------------
 static int poll_cmd(void)
 {
-  if (SIO->FIFO_ST & SIO_FIFO_ST_VLD_Msk)
-    return SIO->FIFO_RD;
+  if (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS)
+    return sio_hw->fifo_rd;
   return 0;
 }
 
@@ -414,7 +378,7 @@ static bool wait_for_trigger(void)
   if (!g_buffer_info.trigger)
     return true;
 
-  display_puts("Waiting for a trigger\r\n");
+  stream_event(StreamEvent_WaitingTrigger);
 
   while (1)
   {
@@ -429,17 +393,14 @@ static bool wait_for_trigger(void)
 //-----------------------------------------------------------------------------
 static void capture_buffer(void)
 {
-  volatile uint32_t *PIO0_INSTR_MEM = (volatile uint32_t *)&PIO0->INSTR_MEM0;
-  volatile uint32_t *PIO1_INSTR_MEM = (volatile uint32_t *)&PIO1->INSTR_MEM0;
   int index, packet;
 
   HAL_GPIO_DP_init();
   HAL_GPIO_DM_init();
   HAL_GPIO_START_init();
 
-  RESETS_SET->RESET = RESETS_RESET_pio0_Msk | RESETS_RESET_pio1_Msk;
-  RESETS_CLR->RESET = RESETS_RESET_pio0_Msk | RESETS_RESET_pio1_Msk;
-  while (0 == RESETS->RESET_DONE_b.pio0 && 0 == RESETS->RESET_DONE_b.pio1);
+  reset_block_mask(RESETS_RESET_PIO0_BITS | RESETS_RESET_PIO1_BITS);
+  unreset_block_mask_wait_blocking(RESETS_RESET_PIO0_BITS | RESETS_RESET_PIO1_BITS);
 
   g_buffer_info.fs = (g_capture_speed == CaptureSpeed_Full);
   g_buffer_info.trigger = (g_capture_trigger == CaptureTrigger_Enabled);
@@ -526,68 +487,75 @@ static void capture_buffer(void)
   };
 
   // PIO0 init
-  PIO0->SM0_CLKDIV = ((g_buffer_info.fs ? 1 : 8) << PIO0_SM0_CLKDIV_INT_Pos);
+  pio0_hw->sm[0].clkdiv = ((g_buffer_info.fs ? 1 : 8) << PIO_SM0_CLKDIV_INT_LSB);
 
   for (int i = 0; i < (int)(sizeof(pio0_ops)/sizeof(uint16_t)); i++)
-    PIO0_INSTR_MEM[i] = pio0_ops[i];
+    pio0_hw->instr_mem[i] = pio0_ops[i];
 
   if (!g_buffer_info.fs)
   {
-    PIO0_INSTR_MEM[1] = OP_WAIT | WAIT_POL_1 | WAIT_SRC_PIN | WAIT_INDEX(1);
-    PIO0_INSTR_MEM[2] = OP_WAIT | WAIT_POL_0 | WAIT_SRC_PIN | WAIT_INDEX(1);
+    pio0_hw->instr_mem[1] = OP_WAIT | WAIT_POL_1 | WAIT_SRC_PIN | WAIT_INDEX(1);
+    pio0_hw->instr_mem[2] = OP_WAIT | WAIT_POL_0 | WAIT_SRC_PIN | WAIT_INDEX(1);
   }
 
-  PIO0->SM0_EXECCTRL = ((g_buffer_info.fs ? DM_INDEX : DP_INDEX) << PIO0_SM0_EXECCTRL_JMP_PIN_Pos) |
-      (30 << PIO0_SM0_EXECCTRL_WRAP_TOP_Pos) | (0 << PIO0_SM0_EXECCTRL_WRAP_BOTTOM_Pos);
+  pio0_hw->sm[0].execctrl = ((g_buffer_info.fs ? DM_INDEX : DP_INDEX) << PIO_SM0_EXECCTRL_JMP_PIN_LSB) |
+      (30 << PIO_SM0_EXECCTRL_WRAP_TOP_LSB) | (0 << PIO_SM0_EXECCTRL_WRAP_BOTTOM_LSB);
 
-  PIO0->SM0_SHIFTCTRL = PIO0_SM0_SHIFTCTRL_FJOIN_RX_Msk | PIO0_SM0_SHIFTCTRL_AUTOPUSH_Msk |
-      (31 << PIO0_SM0_SHIFTCTRL_PUSH_THRESH_Pos);
+  pio0_hw->sm[0].shiftctrl = PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS | PIO_SM0_SHIFTCTRL_AUTOPUSH_BITS |
+      (31 << PIO_SM0_SHIFTCTRL_PUSH_THRESH_LSB);
 
-  PIO0->SM0_PINCTRL = (DP_INDEX << PIO0_SM0_PINCTRL_IN_BASE_Pos);
+  pio0_hw->sm[0].pinctrl = (DP_INDEX << PIO_SM0_PINCTRL_IN_BASE_LSB);
 
-  PIO0->SM0_INSTR = OP_JMP | JMP_ADDR(31);
+  pio0_hw->sm[0].instr = OP_JMP | JMP_ADDR(31);
 
   // PIO1 init
-  PIO1->SM0_CLKDIV = ((g_buffer_info.fs ? 1 : 8) << PIO0_SM0_CLKDIV_INT_Pos);
+  pio1_hw->sm[0].clkdiv = ((g_buffer_info.fs ? 1 : 8) << PIO_SM0_CLKDIV_INT_LSB);
 
   for (int i = 0; i < (int)(sizeof(pio1_ops)/sizeof(uint16_t)); i++)
-    PIO1_INSTR_MEM[i] = pio1_ops[i];
+    pio1_hw->instr_mem[i] = pio1_ops[i];
 
-  PIO1->SM0_EXECCTRL  = (31 << PIO0_SM0_EXECCTRL_WRAP_TOP_Pos) | (0 << PIO0_SM0_EXECCTRL_WRAP_BOTTOM_Pos);
-  PIO1->SM0_SHIFTCTRL = 0;
-  PIO1->SM0_PINCTRL   = (DP_INDEX << PIO0_SM0_PINCTRL_IN_BASE_Pos) |
-      (START_INDEX << PIO0_SM0_PINCTRL_SET_BASE_Pos) | (1 << PIO0_SM0_PINCTRL_SET_COUNT_Pos);
+  pio1_hw->sm[0].execctrl  = (31 << PIO_SM0_EXECCTRL_WRAP_TOP_LSB) | (0 << PIO_SM0_EXECCTRL_WRAP_BOTTOM_LSB);
+  pio1_hw->sm[0].shiftctrl = 0;
+  pio1_hw->sm[0].pinctrl   = (DP_INDEX << PIO_SM0_PINCTRL_IN_BASE_LSB) |
+      (START_INDEX << PIO_SM0_PINCTRL_SET_BASE_LSB) | (1 << PIO_SM0_PINCTRL_SET_COUNT_LSB);
 
-  PIO1->SM0_INSTR = OP_SET | SET_DST_PINDIRS | SET_DATA(1); // Clear the START output
-  PIO1->SM0_INSTR = OP_SET | SET_DST_PINS    | SET_DATA(0);
+  pio1_hw->sm[0].instr = OP_SET | SET_DST_PINDIRS | SET_DATA(1); // Clear the START output
+  pio1_hw->sm[0].instr = OP_SET | SET_DST_PINS    | SET_DATA(0);
 
   index = 2;
   packet = 0;
   g_buffer_info.count = 0;
+  g_buffer_info.errors = 0;
+  g_buffer_info.resets = 0;
+  g_buffer_info.frames = 0;
+  g_buffer_info.folded = 0;
 
   set_error(false);
 
+  stream_response_begin();
+
   if (!wait_for_trigger())
   {
-    display_puts("Capture stopped\r\n");
+    stream_event(StreamEvent_CaptureStopped);
+    stream_send_summary();
     return;
   }
 
-  display_puts("Capture started\r\n");
+  stream_event(StreamEvent_CaptureStarted);
 
-  PIO1_SET->CTRL = (1 << (PIO0_CTRL_SM_ENABLE_Pos + 0));
-  PIO0_SET->CTRL = (1 << (PIO0_CTRL_SM_ENABLE_Pos + 0));
+  hw_set_bits(&pio1_hw->ctrl, (1u << 0));
+  hw_set_bits(&pio0_hw->ctrl, (1u << 0));
 
   while (1)
   {
-    if (0 == (PIO0->FSTAT & (1 << (PIO0_FSTAT_RXEMPTY_Pos + 0))))
+    if (0 == (pio0_hw->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + 0))))
     {
-      uint32_t v = PIO0->RXF0;
+      uint32_t v = pio0_hw->rxf[0];
 
       if (v & 0x80000000)
       {
         g_buffer[packet+0] = 0xffffffff - v;
-        g_buffer[packet+1] = TIMER->TIMELR;
+        g_buffer[packet+1] = timer_hw->timelr;
         g_buffer_info.count++;
         packet = index;
         index += 2;
@@ -608,46 +576,22 @@ static void capture_buffer(void)
       break;
   }
 
-  display_puts("Capture stopped\r\n");
+  stream_event(StreamEvent_CaptureStopped);
 
   process_buffer();
-  display_buffer();
+  stream_buffer();
 }
 
 //-----------------------------------------------------------------------------
-static void print_help(void)
-{
-  display_puts("\r\n-------------------------------------------------------------------\r\n");
-  display_puts("USB Sniffer Lite. Built on "__DATE__" "__TIME__".\r\n");
-  display_puts("\r\n");
-  display_puts("Settings:\r\n");
-  display_puts("  e - Capture speed       : "); display_puts(capture_speed_str[g_capture_speed]); display_puts("\r\n");
-  display_puts("  g - Capture trigger     : "); display_puts(capture_trigger_str[g_capture_trigger]); display_puts("\r\n");
-  display_puts("  l - Capture limit       : "); display_puts(capture_limit_str[g_capture_limit]); display_puts("\r\n");
-  display_puts("  t - Time display format : "); display_puts(display_time_str[g_display_time]); display_puts("\r\n");
-  display_puts("  a - Data display format : "); display_puts(display_data_str[g_display_data]); display_puts("\r\n");
-  display_puts("  f - Fold empty frames   : "); display_puts(display_fold_str[g_display_fold]); display_puts("\r\n");
-  display_puts("\r\n");
-  display_puts("Commands:\r\n");
-  display_puts("  h - Print this help message\r\n");
-  display_puts("  b - Display buffer\r\n");
-  display_puts("  s - Start capture\r\n");
-  display_puts("  p - Stop capture\r\n");
-  display_puts("\r\n");
-}
-
-//-----------------------------------------------------------------------------
-static void change_setting(char *name, int *value, int count, const char *str[])
+static void change_setting(int *value, int count)
 {
   (*value)++;
 
   if (*value == count)
     *value = 0;
 
-  display_puts(name);
-  display_puts(" changed to ");
-  display_puts(str[*value]);
-  display_puts("\r\n");
+  stream_response_begin();
+  stream_send_info();
 }
 
 //-----------------------------------------------------------------------------
@@ -661,62 +605,37 @@ static void core1_main(void)
     int cmd = poll_cmd();
 
     if (cmd == 's')
+    {
       capture_buffer();
-    else if (cmd == 'p')
-      {} // Do nothing here, stop only works if the capture is running
+    }
     else if (cmd == 'b')
-      display_buffer();
-    else if (cmd == 'h' || cmd == '?')
-      print_help();
+    {
+      stream_response_begin();
+      stream_buffer();
+    }
+    else if (cmd == 'h' || cmd == 'i')
+    {
+      stream_response_begin();
+      stream_send_info();
+    }
     else if (cmd == 'e')
-      change_setting("Capture speed", &g_capture_speed, CaptureSpeedCount, capture_speed_str);
+      change_setting(&g_capture_speed, CaptureSpeedCount);
     else if (cmd == 'g')
-      change_setting("Capture trigger", &g_capture_trigger, CaptureTriggerCount, capture_trigger_str);
+      change_setting(&g_capture_trigger, CaptureTriggerCount);
     else if (cmd == 'l')
-      change_setting("Capture limit", &g_capture_limit, CaptureLimitCount, capture_limit_str);
-    else if (cmd == 't')
-      change_setting("Time display format", &g_display_time, DisplayTimeCount, display_time_str);
-    else if (cmd == 'a')
-      change_setting("Data display format", &g_display_data, DisplayDataCount, display_data_str);
-    else if (cmd == 'f')
-      change_setting("Fold empty frames", &g_display_fold, DisplayFoldCount, display_fold_str);
-  }
-}
-
-//-----------------------------------------------------------------------------
-static void core1_start(void)
-{
-  static uint32_t core1_stack[CORE1_STACK_SIZE];
-  uint32_t *stack_ptr = core1_stack + CORE1_STACK_SIZE;
-  const uint32_t cmd[] = { 0, 1, (uint32_t)SCB->VTOR, (uint32_t)stack_ptr, (uint32_t)core1_main };
-
-  while (SIO->FIFO_ST & SIO_FIFO_ST_VLD_Msk)
-    (void)SIO->FIFO_RD;
-
-  __SEV();
-
-  while (SIO->FIFO_ST & SIO_FIFO_ST_VLD_Msk)
-    (void)SIO->FIFO_RD;
-
-  for (int i = 0; i < (int)(sizeof(cmd) / sizeof(uint32_t)); i++)
-  {
-    SIO->FIFO_WR = cmd[i];
-    __SEV();
-
-    while (0 == (SIO->FIFO_ST & SIO_FIFO_ST_VLD_Msk));
-    (void)SIO->FIFO_RD;
+      change_setting(&g_capture_limit, CaptureLimitCount);
   }
 }
 
 //-----------------------------------------------------------------------------
 void capture_init(void)
 {
-  core1_start();
+  multicore_launch_core1(core1_main);
 }
 
 //-----------------------------------------------------------------------------
 void capture_command(int cmd)
 {
-  if (SIO->FIFO_ST & SIO_FIFO_ST_RDY_Msk)
-    SIO->FIFO_WR = cmd;
+  if (sio_hw->fifo_st & SIO_FIFO_ST_RDY_BITS)
+    sio_hw->fifo_wr = cmd;
 }
