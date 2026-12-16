@@ -25,6 +25,12 @@ void usb_endpoint_clear_feature(int ep, int dir);
 void usb_set_address(int address);
 void usb_send(int ep, uint8_t *data, int size);
 void usb_recv(int ep, uint8_t *data, int size);
+bool usb_in_idle(int ep);
+bool usb_in_can_rearm(int ep, int *buf_id);
+bool usb_in_start_single(int ep, const uint8_t *data, int size);
+bool usb_in_start_double(int ep, const uint8_t *data0, int size0,
+    const uint8_t *data1, int size1);
+bool usb_in_rearm(int ep, int buf_id, const uint8_t *data, int size);
 void usb_control_send_zlp(void);
 void usb_control_stall(void);
 void usb_control_send(uint8_t *data, int size);

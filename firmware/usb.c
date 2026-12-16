@@ -24,6 +24,10 @@ typedef struct
 {
   int      in_pid;
   volatile uint8_t *in_buf;
+  volatile uint8_t *in_buf1;
+  int      in_buf_count;
+  uint32_t in_armed;
+  bool     in_double_active;
   int      out_pid;
   volatile uint8_t *out_buf;
   uint8_t  *out_data;
@@ -91,8 +95,9 @@ void usb_reset_endpoints(void)
 
   usb_ep_buf_ptr = USB_DPRAM_BUF_OFFSET;
 
-  usb_ep[0].in_buf  = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + USB_DPRAM_FIXED_SIZE);
-  usb_ep[0].out_buf = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + USB_DPRAM_FIXED_SIZE);
+  usb_ep[0].in_buf       = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + USB_DPRAM_FIXED_SIZE);
+  usb_ep[0].in_buf_count = 1;
+  usb_ep[0].out_buf      = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + USB_DPRAM_FIXED_SIZE);
 }
 
 //-----------------------------------------------------------------------------
@@ -121,12 +126,20 @@ void usb_configure_endpoint(usb_endpoint_descriptor_t *desc)
 
   if (USB_IN_ENDPOINT == dir)
   {
-    usb_ep[ep].in_buf = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + usb_ep_buf_ptr);
+    bool dbl = (ep != 0 && type == USB_BULK_ENDPOINT && size == 64);
+
+    usb_ep[ep].in_buf       = (volatile uint8_t *)(USBCTRL_DPRAM_BASE + usb_ep_buf_ptr);
+    usb_ep[ep].in_buf1      = dbl ? usb_ep[ep].in_buf + size : NULL;
+    usb_ep[ep].in_buf_count = dbl ? 2 : 1;
+    usb_ep[ep].in_armed     = 0;
+    usb_ep[ep].in_double_active = false;
 
     usb_dpram->ep_ctrl[ep-1].in = EP_CTRL_ENABLE_BITS |
         EP_CTRL_INTERRUPT_PER_BUFFER |
         (type << EP_CTRL_BUFFER_TYPE_LSB) |
         usb_ep_buf_ptr;
+
+    usb_ep_buf_ptr += dbl ? size * 2 : size;
   }
   else
   {
@@ -136,9 +149,9 @@ void usb_configure_endpoint(usb_endpoint_descriptor_t *desc)
         EP_CTRL_INTERRUPT_PER_BUFFER |
         (type << EP_CTRL_BUFFER_TYPE_LSB) |
         usb_ep_buf_ptr;
-  }
 
-  usb_ep_buf_ptr += size;
+    usb_ep_buf_ptr += size;
+  }
 }
 
 //-----------------------------------------------------------------------------
@@ -186,6 +199,8 @@ void usb_endpoint_clear_feature(int ep, int dir)
   if (USB_IN_ENDPOINT == dir)
   {
     usb_ep[ep].in_pid = 0;
+    usb_ep[ep].in_armed = 0;
+    usb_ep[ep].in_double_active = false;
     usb_dpram->ep_buf_ctrl[ep].in &= ~USB_BUF_CTRL_STALL;
   }
   else
@@ -225,12 +240,160 @@ static void usb_start_out_transfer(int ep, int size)
 }
 
 //-----------------------------------------------------------------------------
+static void usb_in_copy(int ep, int buf_id, const uint8_t *data, int size)
+{
+  volatile uint8_t *buf = buf_id ? usb_ep[ep].in_buf1 : usb_ep[ep].in_buf;
+
+  for (int i = 0; i < size; i++)
+    buf[i] = data[i];
+}
+
+//-----------------------------------------------------------------------------
+static void usb_in_write_control32(int ep, uint16_t ctrl0, uint16_t ctrl1)
+{
+  uint32_t value = (uint32_t)ctrl0 | ((uint32_t)ctrl1 << 16);
+
+  usb_dpram->ep_buf_ctrl[ep].in = value &
+      ~(USB_BUF_CTRL_AVAIL | (USB_BUF_CTRL_AVAIL << 16));
+  busy_wait_at_least_cycles(12);
+  usb_dpram->ep_buf_ctrl[ep].in = value;
+}
+
+//-----------------------------------------------------------------------------
+static void usb_in_write_control16(int ep, int buf_id, uint16_t ctrl)
+{
+  volatile uint16_t *reg = (volatile uint16_t *)&usb_dpram->ep_buf_ctrl[ep].in;
+
+  reg[buf_id] = ctrl & ~USB_BUF_CTRL_AVAIL;
+  busy_wait_at_least_cycles(12);
+  reg[buf_id] = ctrl;
+}
+
+//-----------------------------------------------------------------------------
+static uint16_t usb_in_make_control(int ep, int size, bool reset_sel)
+{
+  uint16_t ctrl = (uint16_t)size | USB_BUF_CTRL_FULL | USB_BUF_CTRL_AVAIL;
+
+  if (usb_ep[ep].in_pid)
+    ctrl |= USB_BUF_CTRL_DATA1_PID;
+
+  usb_ep[ep].in_pid ^= 1;
+
+  if (reset_sel)
+    ctrl |= USB_BUF_CTRL_SEL; // reset buffer selector to buffer 0 (bit 12)
+
+  return ctrl;
+}
+
+//-----------------------------------------------------------------------------
+bool usb_in_idle(int ep)
+{
+  if (ep <= 0 || ep >= USB_EP_NUM)
+    return false;
+  return usb_ep[ep].in_armed == 0;
+}
+
+//-----------------------------------------------------------------------------
+bool usb_in_can_rearm(int ep, int *buf_id)
+{
+  if (ep <= 0 || ep >= USB_EP_NUM || !usb_ep[ep].in_double_active)
+    return false;
+
+  if (usb_ep[ep].in_armed == 1)
+  {
+    if (buf_id)
+      *buf_id = 1;
+    return true;
+  }
+
+  if (usb_ep[ep].in_armed == 2)
+  {
+    if (buf_id)
+      *buf_id = 0;
+    return true;
+  }
+
+  return false;
+}
+
+//-----------------------------------------------------------------------------
+bool usb_in_start_single(int ep, const uint8_t *data, int size)
+{
+  if (ep <= 0 || ep >= USB_EP_NUM || size < 0 || size > 64)
+    return false;
+  if (usb_ep[ep].in_armed != 0)
+    return false;
+
+  // Single-buffer mode: clear the double-buffer bit so the controller always
+  // uses buffer 0.
+  usb_dpram->ep_ctrl[ep-1].in &= ~EP_CTRL_DOUBLE_BUFFERED_BITS;
+  usb_ep[ep].in_double_active = false;
+
+  usb_in_copy(ep, 0, data, size);
+  uint16_t ctrl0 = usb_in_make_control(ep, size, true);
+
+  usb_in_write_control32(ep, ctrl0, 0);
+  usb_ep[ep].in_armed = 1;
+  return true;
+}
+
+//-----------------------------------------------------------------------------
+bool usb_in_start_double(int ep, const uint8_t *data0, int size0,
+    const uint8_t *data1, int size1)
+{
+  if (ep <= 0 || ep >= USB_EP_NUM || usb_ep[ep].in_buf_count != 2)
+    return false;
+  if (usb_ep[ep].in_armed != 0)
+    return false;
+  if (size0 < 0 || size0 > 64 || size1 < 0 || size1 > 64)
+    return false;
+
+  usb_dpram->ep_ctrl[ep-1].in |= EP_CTRL_DOUBLE_BUFFERED_BITS;
+  usb_ep[ep].in_double_active = true;
+
+  usb_in_copy(ep, 0, data0, size0);
+  usb_in_copy(ep, 1, data1, size1);
+
+  uint16_t ctrl0 = usb_in_make_control(ep, size0, true);
+  uint16_t ctrl1 = usb_in_make_control(ep, size1, false);
+
+  usb_in_write_control32(ep, ctrl0, ctrl1);
+  usb_ep[ep].in_armed = 3;
+  return true;
+}
+
+//-----------------------------------------------------------------------------
+bool usb_in_rearm(int ep, int buf_id, const uint8_t *data, int size)
+{
+  if (ep <= 0 || ep >= USB_EP_NUM || buf_id < 0 || buf_id > 1)
+    return false;
+  if (!usb_ep[ep].in_double_active || size < 0 || size > 64)
+    return false;
+  if (usb_ep[ep].in_armed & (1u << buf_id))
+    return false;
+
+  usb_in_copy(ep, buf_id, data, size);
+  uint16_t ctrl = usb_in_make_control(ep, size, false);
+
+  usb_in_write_control16(ep, buf_id, ctrl);
+  usb_ep[ep].in_armed |= (1u << buf_id);
+  return true;
+}
+
+//-----------------------------------------------------------------------------
 void usb_send(int ep, uint8_t *data, int size)
 {
-  for (int i = 0; i < size; i++)
-    usb_ep[ep].in_buf[i] = data[i];
+  if (ep == 0)
+  {
+    for (int i = 0; i < size; i++)
+      usb_ep[0].in_buf[i] = data[i];
 
-  usb_start_in_transfer(ep, size);
+    usb_start_in_transfer(0, size);
+    return;
+  }
+
+  if (usb_in_idle(ep))
+    usb_in_start_single(ep, data, size);
 }
 
 //-----------------------------------------------------------------------------
@@ -335,11 +498,13 @@ void usb_task(void)
 
   if (status & USB_INTS_BUFF_STATUS_BITS)
   {
-    status = usb_hw->buf_status;
+    uint32_t buf_status = usb_hw->buf_status;
 
-    if (status & USB_BUFF_STATUS_EP0_OUT_BITS)
+    if (buf_status & USB_BUFF_STATUS_EP0_OUT_BITS)
     {
       int size = usb_dpram->ep_buf_ctrl[0].out & USB_BUF_CTRL_LEN_MASK;
+
+      usb_hw->buf_status = USB_BUFF_STATUS_EP0_OUT_BITS;
 
       if (usb_control_recv_callback)
       {
@@ -349,19 +514,50 @@ void usb_task(void)
       }
     }
 
-    flags = status >> 2;
+    flags = buf_status >> 2;
 
     for (int ep = 1; ep < USB_EP_NUM && flags > 0; ep++)
     {
-      if (flags & 1) // IN
+      uint32_t in_bit = 1u << (ep * 2);
+
+      if (buf_status & in_bit)
       {
-        usb_send_callback(ep);
+        if (usb_ep[ep].in_buf_count > 1)
+        {
+          // Double buffering can complete both buffers before the status bit is
+          // cleared; clearing it re-sets immediately, so loop until drained.
+          while (usb_hw->buf_status & in_bit)
+          {
+            int buf_id = (usb_hw->buf_cpu_should_handle & in_bit) ? 1 : 0;
+
+            usb_hw->buf_status = in_bit;
+
+            if (usb_ep[ep].in_double_active)
+              usb_ep[ep].in_armed &= ~(1u << buf_id);
+            else
+            {
+              usb_ep[ep].in_armed = 0;
+              usb_ep[ep].in_double_active = false;
+            }
+
+            usb_send_callback(ep);
+          }
+        }
+        else
+        {
+          usb_hw->buf_status = in_bit;
+          usb_ep[ep].in_armed = 0;
+          usb_send_callback(ep);
+        }
       }
 
       if (flags & 2) // OUT
       {
+        uint32_t out_bit = in_bit << 1;
         int size = usb_dpram->ep_buf_ctrl[ep].out & USB_BUF_CTRL_LEN_MASK;
         int copy = size;
+
+        usb_hw->buf_status = out_bit;
 
         if (usb_ep[ep].out_data && copy > usb_ep[ep].out_max)
           copy = usb_ep[ep].out_max;
@@ -377,7 +573,5 @@ void usb_task(void)
 
       flags >>= 2;
     }
-
-    usb_hw->buf_status = status;
   }
 }

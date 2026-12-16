@@ -2,6 +2,7 @@
 // Copyright (c) 2022, Alex Taradov <alex@taradov.com>. All rights reserved.
 
 /*- Includes ----------------------------------------------------------------*/
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "hardware/structs/sio.h"
@@ -9,16 +10,80 @@
 #include "capture.h"
 #include "globals.h"
 
+/*- Definitions -------------------------------------------------------------*/
+// SIO FIFO words carry up to three stream bytes in bits 0..23. Bits 24..31
+// hold the valid byte count (1..3), which makes partial words self-describing.
+#define STREAM_FIFO_PAYLOAD     3
+
+// Dump chunk encoding sink. The chunk payload is generated into RAM first so
+// its length can be prefixed as a Chunk record. The extra margin lets the last
+// record cross the requested budget without splitting a record.
+#define STREAM_CHUNK_LIMIT_MAX  STREAM_DUMP_MAX_CHUNK
+#define STREAM_CHUNK_BUF_TOTAL  (STREAM_DUMP_MAX_CHUNK + 2048)
+
+/*- Types -------------------------------------------------------------------*/
+typedef struct
+{
+  bool active;
+  bool paused;
+  bool done;
+  int  index;
+  int  ptr;
+  bool folding;
+  int  fold_count;
+} stream_dump_state_t;
+
 /*- Variables ---------------------------------------------------------------*/
 static uint32_t g_stream_prev_time;
+static stream_dump_state_t g_dump;
+
+static uint8_t g_fifo_bytes[STREAM_FIFO_PAYLOAD];
+static int g_fifo_len = 0;
+
+static uint8_t g_chunk_buf[STREAM_CHUNK_BUF_TOTAL];
+static uint8_t *g_sink_buf = NULL;
+static int g_sink_cap = 0;
+static int g_sink_len = 0;
 
 /*- Implementations ---------------------------------------------------------*/
 
 //-----------------------------------------------------------------------------
+static void stream_fifo_putc(uint8_t c)
+{
+  g_fifo_bytes[g_fifo_len++] = c;
+
+  if (g_fifo_len == STREAM_FIFO_PAYLOAD)
+    stream_flush();
+}
+
+//-----------------------------------------------------------------------------
+void stream_flush(void)
+{
+  if (!g_fifo_len)
+    return;
+
+  while (0 == (sio_hw->fifo_st & SIO_FIFO_ST_RDY_BITS));
+
+  uint32_t word = (uint32_t)g_fifo_bytes[0] |
+      ((uint32_t)g_fifo_bytes[1] << 8) |
+      ((uint32_t)g_fifo_bytes[2] << 16) |
+      ((uint32_t)g_fifo_len << 24);
+
+  sio_hw->fifo_wr = word;
+  g_fifo_len = 0;
+}
+
+//-----------------------------------------------------------------------------
 void stream_putc(uint8_t c)
 {
-  while (0 == (sio_hw->fifo_st & SIO_FIFO_ST_RDY_BITS));
-  sio_hw->fifo_wr = c;
+  if (g_sink_buf)
+  {
+    if (g_sink_len < g_sink_cap)
+      g_sink_buf[g_sink_len++] = c;
+    return;
+  }
+
+  stream_fifo_putc(c);
 }
 
 //-----------------------------------------------------------------------------
@@ -44,14 +109,30 @@ static void stream_put_uleb128(uint32_t v)
 }
 
 //-----------------------------------------------------------------------------
-void stream_response_begin(int speed)
+static void stream_response_begin_internal(uint8_t req_id, int speed, bool reset_time)
 {
-  g_stream_prev_time = 0;
+  if (reset_time)
+    g_stream_prev_time = 0;
 
   stream_putc(STREAM_SYNC0);
   stream_putc(STREAM_SYNC1);
   stream_putc(STREAM_PROTOCOL_VERSION);
+  stream_putc(req_id);
   stream_putc(speed);
+}
+
+//-----------------------------------------------------------------------------
+void stream_response_begin(uint8_t req_id, int speed)
+{
+  stream_response_begin_internal(req_id, speed, true);
+}
+
+//-----------------------------------------------------------------------------
+void stream_response_end(int status)
+{
+  stream_putc(StreamTag_End);
+  stream_putc((uint8_t)status);
+  stream_flush();
 }
 
 //-----------------------------------------------------------------------------
@@ -66,6 +147,7 @@ void stream_event(int event)
 {
   stream_putc(StreamTag_Event);
   stream_putc(event);
+  stream_flush();
 }
 
 //-----------------------------------------------------------------------------
@@ -195,6 +277,13 @@ static void stream_emit_record(uint32_t flags, uint32_t time, uint8_t *data, uin
 }
 
 //-----------------------------------------------------------------------------
+static void stream_emit_folded(int fold_count)
+{
+  stream_putc(StreamTag_Folded);
+  stream_put_uleb128(fold_count);
+}
+
+//-----------------------------------------------------------------------------
 void stream_buffer(void)
 {
   int ptr = 0;
@@ -224,8 +313,7 @@ void stream_buffer(void)
           continue;
         }
 
-        stream_putc(StreamTag_Folded);
-        stream_put_uleb128(fold_count);
+        stream_emit_folded(fold_count);
         fold_count = 0;
         folding = false;
       }
@@ -242,10 +330,174 @@ void stream_buffer(void)
   }
 
   if (folding && fold_count)
+    stream_emit_folded(fold_count);
+}
+
+//-----------------------------------------------------------------------------
+static void stream_sink_begin(void)
+{
+  g_sink_buf = g_chunk_buf;
+  g_sink_cap = (int)sizeof(g_chunk_buf);
+  g_sink_len = 0;
+}
+
+//-----------------------------------------------------------------------------
+static int stream_sink_end(void)
+{
+  int len = g_sink_len;
+
+  g_sink_buf = NULL;
+  g_sink_cap = 0;
+  g_sink_len = 0;
+  return len;
+}
+
+//-----------------------------------------------------------------------------
+void stream_dump_begin(void)
+{
+  g_dump.active = true;
+  g_dump.paused = false;
+  g_dump.done = false;
+  g_dump.index = 0;
+  g_dump.ptr = 0;
+  g_dump.folding = false;
+  g_dump.fold_count = 0;
+  g_stream_prev_time = 0;
+}
+
+//-----------------------------------------------------------------------------
+void stream_dump_abort(void)
+{
+  g_dump.active = false;
+  g_dump.paused = false;
+  g_dump.done = false;
+  g_dump.index = 0;
+  g_dump.ptr = 0;
+  g_dump.folding = false;
+  g_dump.fold_count = 0;
+}
+
+//-----------------------------------------------------------------------------
+bool stream_dump_set_paused(bool paused)
+{
+  if (!g_dump.active)
+    return false;
+
+  g_dump.paused = paused;
+  return true;
+}
+
+//-----------------------------------------------------------------------------
+bool stream_dump_is_active(void)
+{
+  return g_dump.active;
+}
+
+//-----------------------------------------------------------------------------
+void stream_send_dump_chunk(uint8_t req_id, uint32_t max_bytes)
+{
+  int speed = g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low;
+
+  stream_response_begin_internal(req_id, speed, false);
+
+  if (!g_dump.active)
   {
-    stream_putc(StreamTag_Folded);
-    stream_put_uleb128(fold_count);
+    stream_response_end(StreamStatus_NoDump);
+    return;
   }
 
-  stream_send_summary();
+  if (g_dump.paused)
+  {
+    stream_response_end(StreamStatus_Paused);
+    return;
+  }
+
+  if (g_dump.done)
+  {
+    stream_response_end(StreamStatus_Eof);
+    return;
+  }
+
+  int limit = max_bytes ? (int)max_bytes : STREAM_DUMP_DEFAULT_CHUNK;
+  if (limit > STREAM_CHUNK_LIMIT_MAX)
+    limit = STREAM_CHUNK_LIMIT_MAX;
+  if (limit < 1)
+    limit = 1;
+
+  stream_sink_begin();
+
+  while (g_dump.index < g_buffer_info.count)
+  {
+    uint32_t flags = g_buffer[g_dump.ptr];
+    uint32_t time  = g_buffer[g_dump.ptr+1];
+    uint32_t size  = flags & CAPTURE_SIZE_MASK;
+    uint8_t *data  = (uint8_t *)&g_buffer[g_dump.ptr+2];
+    bool sof = stream_record_is_sof(flags, data, size);
+    int next_ptr = g_dump.ptr + 2 + ((int)(size + 3) / 4);
+
+    if (g_sink_len >= limit)
+      break;
+
+    // Leave enough margin for one worst-case record unless the sink is empty.
+    if (g_sink_len > 0 && g_sink_len + (int)size + 24 > g_sink_cap)
+      break;
+
+    bool emit = true;
+    if (g_stream_fold == StreamFold_Enabled)
+    {
+      if (g_dump.folding)
+      {
+        if (!sof)
+        {
+          emit = false;
+        }
+        else if (flags & CAPTURE_MAY_FOLD)
+        {
+          g_dump.fold_count++;
+          emit = false;
+        }
+        else
+        {
+          stream_emit_folded(g_dump.fold_count);
+          g_dump.fold_count = 0;
+          g_dump.folding = false;
+        }
+      }
+
+      if (emit && sof && (flags & CAPTURE_MAY_FOLD))
+      {
+        g_dump.folding = true;
+        g_dump.fold_count = 1;
+        emit = false;
+      }
+    }
+
+    if (emit)
+      stream_emit_record(flags, time, data, size);
+
+    g_dump.ptr = next_ptr;
+    g_dump.index++;
+  }
+
+  if (g_dump.index >= g_buffer_info.count)
+  {
+    if (g_dump.folding && g_dump.fold_count)
+      stream_emit_folded(g_dump.fold_count);
+
+    g_dump.folding = false;
+    g_dump.fold_count = 0;
+    stream_send_summary();
+    g_dump.done = true;
+  }
+
+  int len = stream_sink_end();
+
+  if (len > 0)
+  {
+    stream_putc(StreamTag_Chunk);
+    stream_put_uleb128((uint32_t)len);
+    stream_write(g_chunk_buf, len);
+  }
+
+  stream_response_end(StreamStatus_Ok);
 }

@@ -12,16 +12,19 @@
 #include "pico/unique_id.h"
 #include "hal_gpio.h"
 #include "capture.h"
+#include "command.h"
 #include "globals.h"
 #include "utils.h"
 #include "usb.h"
 #include "usb_descriptors.h"
+#include "stream.h"
 
 /*- Definitions -------------------------------------------------------------*/
 // PIO capture timing is tuned for exactly 120 MHz (10 PIO cycles per USB bit)
 #define F_CPU      120000000
 
 #define USB_BUFFER_SIZE    64
+#define TX_QUEUE_SIZE      256
 #define SEND_TIMEOUT       2000 // us
 #define STATUS_TIMEOUT     500000 // us
 
@@ -30,10 +33,14 @@ HAL_GPIO_PIN(LED_R, 0, 26, GPIO_FUNC_SIO)
 
 /*- Variables ---------------------------------------------------------------*/
 static uint8_t app_recv_buffer[USB_BUFFER_SIZE];
-static uint8_t app_send_buffer[USB_BUFFER_SIZE];
-static int app_send_buffer_ptr = 0;
+
+static uint8_t tx_queue[TX_QUEUE_SIZE];
+static int tx_head = 0;
+static int tx_tail = 0;
+static int tx_count = 0;
+
 static bool app_send_zlp = false;
-static bool app_send_pending = false;
+static bool send_flush_due = false;
 static bool app_recv_pending = false;
 static bool app_configured = false;
 
@@ -93,31 +100,143 @@ static void reset_send_timeout(void)
 }
 
 //-----------------------------------------------------------------------------
-static bool send_timeout(void)
+static void send_timer_task(void)
 {
   if (timer_hw->intr & TIMER_INTR_ALARM_1_BITS)
   {
     timer_hw->intr = TIMER_INTR_ALARM_1_BITS;
-    return true;
+    send_flush_due = true;
   }
-  return false;
 }
 
 //-----------------------------------------------------------------------------
-static void send_buffer(void)
+static int tx_free(void)
 {
-  usb_send(USB_VENDOR_EP_SEND, app_send_buffer, app_send_buffer_ptr);
-
-  app_send_zlp = (USB_BUFFER_SIZE == app_send_buffer_ptr);
-  app_send_pending = true;
-  app_send_buffer_ptr = 0;
+  return TX_QUEUE_SIZE - tx_count;
 }
 
 //-----------------------------------------------------------------------------
-static void vendor_send_callback(int size)
+static void tx_push_byte(uint8_t b)
 {
-  (void)size;
-  app_send_pending = false;
+  tx_queue[tx_head] = b;
+  tx_head = (tx_head + 1) % TX_QUEUE_SIZE;
+  tx_count++;
+}
+
+//-----------------------------------------------------------------------------
+static int tx_peek(int offset, uint8_t *dst, int size)
+{
+  int avail = tx_count - offset;
+  if (size > avail)
+    size = avail;
+  if (size < 0)
+    size = 0;
+
+  for (int i = 0; i < size; i++)
+    dst[i] = tx_queue[(tx_tail + offset + i) % TX_QUEUE_SIZE];
+
+  return size;
+}
+
+//-----------------------------------------------------------------------------
+static void tx_consume(int size)
+{
+  tx_tail = (tx_tail + size) % TX_QUEUE_SIZE;
+  tx_count -= size;
+}
+
+//-----------------------------------------------------------------------------
+static void tx_pump(void)
+{
+  uint8_t pkt0[USB_BUFFER_SIZE];
+  uint8_t pkt1[USB_BUFFER_SIZE];
+
+  if (!app_configured)
+    return;
+
+  if (send_flush_due && !tx_count && !app_send_zlp)
+    send_flush_due = false;
+
+  if (usb_in_idle(USB_VENDOR_EP_SEND))
+  {
+    if (tx_count >= 2 * USB_BUFFER_SIZE)
+    {
+      tx_peek(0, pkt0, USB_BUFFER_SIZE);
+      tx_peek(USB_BUFFER_SIZE, pkt1, USB_BUFFER_SIZE);
+
+      if (usb_in_start_double(USB_VENDOR_EP_SEND, pkt0, USB_BUFFER_SIZE,
+            pkt1, USB_BUFFER_SIZE))
+      {
+        tx_consume(2 * USB_BUFFER_SIZE);
+        app_send_zlp = true;
+      }
+    }
+    else if (send_flush_due && tx_count)
+    {
+      int size = tx_peek(0, pkt0, USB_BUFFER_SIZE);
+
+      if (usb_in_start_single(USB_VENDOR_EP_SEND, pkt0, size))
+      {
+        tx_consume(size);
+        app_send_zlp = (size == USB_BUFFER_SIZE);
+        if (!tx_count)
+          send_flush_due = false;
+      }
+    }
+    else if (send_flush_due && app_send_zlp)
+    {
+      if (usb_in_start_single(USB_VENDOR_EP_SEND, pkt0, 0))
+      {
+        app_send_zlp = false;
+        send_flush_due = false;
+      }
+    }
+    else if (send_flush_due)
+    {
+      send_flush_due = false;
+    }
+    return;
+  }
+
+  int buf_id;
+
+  if (usb_in_can_rearm(USB_VENDOR_EP_SEND, &buf_id))
+  {
+    if (tx_count >= USB_BUFFER_SIZE)
+    {
+      tx_peek(0, pkt0, USB_BUFFER_SIZE);
+
+      if (usb_in_rearm(USB_VENDOR_EP_SEND, buf_id, pkt0, USB_BUFFER_SIZE))
+      {
+        tx_consume(USB_BUFFER_SIZE);
+        app_send_zlp = true;
+      }
+    }
+    else if (send_flush_due && tx_count)
+    {
+      int size = tx_peek(0, pkt0, USB_BUFFER_SIZE);
+
+      if (usb_in_rearm(USB_VENDOR_EP_SEND, buf_id, pkt0, size))
+      {
+        tx_consume(size);
+        app_send_zlp = (size == USB_BUFFER_SIZE);
+        if (!tx_count)
+          send_flush_due = false;
+      }
+    }
+    else if (send_flush_due && app_send_zlp)
+    {
+      if (usb_in_rearm(USB_VENDOR_EP_SEND, buf_id, pkt0, 0))
+      {
+        app_send_zlp = false;
+        send_flush_due = false;
+      }
+    }
+    else if (send_flush_due)
+    {
+      send_flush_due = false;
+    }
+  }
 }
 
 //-----------------------------------------------------------------------------
@@ -130,37 +249,19 @@ static void stream_task(void)
     return;
   }
 
-  if (app_send_pending)
-    return;
-
-  while (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS)
+  while ((sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS) && tx_free() >= 3)
   {
-    app_send_buffer[app_send_buffer_ptr++] = sio_hw->fifo_rd;
+    uint32_t word = sio_hw->fifo_rd;
+    int count = word >> 24;
+
+    if (count < 1 || count > 3)
+      continue;
+
+    for (int i = 0; i < count; i++)
+      tx_push_byte((uint8_t)(word >> (i * 8)));
 
     reset_send_timeout();
-
-    if (USB_BUFFER_SIZE == app_send_buffer_ptr)
-    {
-      send_buffer();
-      break;
-    }
-  }
-}
-
-//-----------------------------------------------------------------------------
-static void send_timer_task(void)
-{
-  if (send_timeout())
-  {
-    if (app_send_pending)
-    {
-      // Retry after the outstanding IN transfer completes.
-      reset_send_timeout();
-    }
-    else if (app_send_zlp || app_send_buffer_ptr)
-    {
-      send_buffer();
-    }
+    send_flush_due = false;
   }
 }
 
@@ -168,24 +269,28 @@ static void send_timer_task(void)
 void usb_configuration_callback(int config)
 {
   app_configured = (config != 0);
-  app_send_pending = false;
   app_send_zlp = false;
-  app_send_buffer_ptr = 0;
-  app_recv_pending = false;
+  send_flush_due = false;
+  tx_head = 0;
+  tx_tail = 0;
+  tx_count = 0;
 
   if (!app_configured)
+  {
+    app_recv_pending = false;
+    command_rx_reset();
     return;
+  }
 
-  app_recv_pending = true;
-  usb_recv(USB_VENDOR_EP_RECV, app_recv_buffer, sizeof(app_recv_buffer));
-}
-
-//-----------------------------------------------------------------------------
-static char lower(char c)
-{
-  if ('A' <= c && c <= 'Z')
-    return c - ('A' - 'a');
-  return c;
+  if (command_ring_free_frames() >= COMMAND_USB_MAX_FRAMES)
+  {
+    app_recv_pending = true;
+    usb_recv(USB_VENDOR_EP_RECV, app_recv_buffer, sizeof(app_recv_buffer));
+  }
+  else
+  {
+    app_recv_pending = false;
+  }
 }
 
 //-----------------------------------------------------------------------------
@@ -196,11 +301,26 @@ static void vendor_recv_callback(int size)
   if (!app_configured)
     return;
 
-  for (int i = 0; i < size; i++)
-    capture_command(lower(app_recv_buffer[i]));
+  command_rx_feed(app_recv_buffer, size);
 
-  app_recv_pending = true;
-  usb_recv(USB_VENDOR_EP_RECV, app_recv_buffer, sizeof(app_recv_buffer));
+  if (command_ring_free_frames() >= COMMAND_USB_MAX_FRAMES)
+  {
+    app_recv_pending = true;
+    usb_recv(USB_VENDOR_EP_RECV, app_recv_buffer, sizeof(app_recv_buffer));
+  }
+}
+
+//-----------------------------------------------------------------------------
+static void rx_rearm_task(void)
+{
+  if (!app_configured || app_recv_pending)
+    return;
+
+  if (command_ring_free_frames() >= COMMAND_USB_MAX_FRAMES)
+  {
+    app_recv_pending = true;
+    usb_recv(USB_VENDOR_EP_RECV, app_recv_buffer, sizeof(app_recv_buffer));
+  }
 }
 
 //-----------------------------------------------------------------------------
@@ -214,8 +334,8 @@ int main(void)
 {
   sys_init();
   timer_init();
+  command_ring_init();
   usb_init();
-  usb_set_callback(USB_VENDOR_EP_SEND, vendor_send_callback);
   usb_set_callback(USB_VENDOR_EP_RECV, vendor_recv_callback);
   serial_number_init();
   capture_init();
@@ -231,6 +351,8 @@ int main(void)
     usb_task();
     stream_task();
     send_timer_task();
+    tx_pump();
+    rx_rearm_task();
     status_timer_task();
   }
 

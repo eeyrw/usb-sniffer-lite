@@ -18,8 +18,9 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
-On Windows install a WinUSB/libusb driver for the device (for example with
-Zadig).
+Device nodes normally appear as `/dev/bus/usb/...`; after installing the rule
+non-root access should work without `sudo`. On Windows install a WinUSB/libusb
+driver for the device (for example with Zadig).
 
 ## Usage
 
@@ -33,8 +34,11 @@ Zadig).
 # Start a capture, print decoded packets, save raw stream and JSONL
 .venv/bin/python tools/usbsniffer.py capture --raw capture.raw --json capture.jsonl
 
-# Dump the current capture buffer
-.venv/bin/python tools/usbsniffer.py dump --raw dump.raw
+# Dump the current capture buffer in pipelined chunks
+.venv/bin/python tools/usbsniffer.py dump --raw dump.raw --json dump.jsonl
+
+# Dump with a custom chunk size, pipeline window, and pause/resume test
+.venv/bin/python tools/usbsniffer.py dump --chunk-size 1024 --window 4 --pause-after 3 --pause-ms 100
 
 # Decode a previously saved raw protocol stream
 .venv/bin/python tools/usbsniffer.py parse capture.raw
@@ -43,5 +47,13 @@ Zadig).
 .venv/bin/python tools/usbsniffer.py dump --json dump.jsonl --no-print
 ```
 
-Press `Ctrl+C` during `capture` to send the stop command (`p`) and drain the
-ending summary from the device.
+Press `Ctrl+C` during `capture` to send `STOP_CAPTURE` and drain the ending
+response. Press `Ctrl+C` during `dump` to send `DUMP_ABORT` and drain the
+responses of already-pipelined chunks plus the abort acknowledgement.
+
+`dump` sends `DUMP_START`, then pipelines up to `--window` `DUMP_CHUNK` commands
+(`--window` defaults to 4). Responses are matched by request id and the chunk
+payloads are fed into one continuous record decoder, so timestamps survive chunk
+boundaries. `--chunk-size` defaults to 4096 and is clamped to 4096 by the
+firmware. The optional `--pause-after`/`--pause-ms` options exercise
+`DUMP_PAUSE`/`DUMP_RESUME` between chunks.

@@ -39,7 +39,6 @@ typedef struct
 
 /*- Prototypes --------------------------------------------------------------*/
 void capture_init(void);
-void capture_command(int cmd);
 int capture_limit_value(void);
 
 #endif // _CAPTURE_H_

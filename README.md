@@ -5,9 +5,10 @@ Full Speed modes.
 
 The firmware presents itself as a vendor-specific USB device (not a CDC/VCP serial
 port) with a 64-byte bulk IN endpoint (`0x81`) for the raw packet stream and a
-64-byte bulk OUT endpoint (`0x02`) for single-byte commands. A compact binary
-protocol is described in [doc/PROTOCOL.md](doc/PROTOCOL.md). No text formatting is
-done on the device; captured USB packets are sent to the PC for analysis.
+64-byte bulk OUT endpoint (`0x02`) for 8-byte command frames. A compact binary
+protocol (version 3) is described in [doc/PROTOCOL.md](doc/PROTOCOL.md). No text
+formatting is done on the device; captured USB packets are sent to the PC for
+analysis.
 
 The firmware is built with official pico-sdk 2.3.1 (tracked as a git submodule at
 `third_party/pico-sdk`). Boot RP2040 into the BootROM mode and copy the generated
@@ -105,7 +106,7 @@ non-root access to the VID/PID `6666:6610` device on Linux.
 
 ## Settings
 
-The following settings are supported (binary command bytes over bulk OUT):
+The following settings are supported (opcodes in 8-byte bulk OUT command frames):
 
 * Capture speed (`0x81` Low / `0x82` Full)
 * Capture trigger (`0x83` Enabled / `0x84` Disabled)
@@ -118,12 +119,20 @@ device sends the raw packet stream.
 
 ## Commands
 
-The following single-byte binary commands are supported over the bulk OUT endpoint:
+Commands are 8-byte frames (`A5 5A 03 <req_id> <opcode> <arg24>`) written to the
+bulk OUT endpoint. Each response header echoes the request id and the command
+completes with an `End` record:
 
 * `0x01` (`GET_INFO`) -- returns a binary Info record
 * `0x02` (`START_CAPTURE`) -- waits for trigger if enabled, captures, streams records + Summary
 * `0x03` (`STOP_CAPTURE`) -- stops a pending trigger wait or an active capture
-* `0x04` (`DUMP_BUFFER`) -- streams buffered records + Summary
+* `0x04` (`DUMP_START`) -- starts a chunked dump session over the buffered capture
+* `0x05` (`DUMP_CHUNK`) -- emits the next chunk of the active dump session (argument = max bytes)
+* `0x06` / `0x07` (`DUMP_PAUSE` / `DUMP_RESUME`) -- pause/resume the dump session
+* `0x08` (`DUMP_ABORT`) -- cancel the dump session
 
-See [doc/PROTOCOL.md](doc/PROTOCOL.md) for the protocol version 2 binary record
+Multiple commands may be pipelined; responses are ordered and identified by
+`req_id`. The firmware also packs stream bytes three-per-word through the inter-core
+SIO FIFO and double-buffers the bulk IN endpoint for higher throughput. See
+[doc/PROTOCOL.md](doc/PROTOCOL.md) for the protocol version 3 binary record
 format, endpoint addresses and bandwidth considerations.

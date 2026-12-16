@@ -21,6 +21,7 @@ add_executable(usb_sniffer_lite
     firmware/main.c
     firmware/utils.c
     firmware/capture.c
+    firmware/command.c
     firmware/stream.c
     firmware/usb.c
     firmware/usb_std.c

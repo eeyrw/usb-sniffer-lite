@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""PC-side receiver/parser for USB Sniffer Lite (RP2040, vendor binary stream)."""
+"""PC-side receiver/parser for USB Sniffer Lite (RP2040, protocol v3)."""
 
 import argparse
+from collections import deque
 import json
+import signal
 import struct
 import sys
 import time
@@ -14,7 +16,8 @@ EP_OUT = 0x02
 
 SYNC0 = 0xA5
 SYNC1 = 0x5A
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
+CMD_FRAME_SIZE = 8
 
 DATA_PIDS = {3, 7, 11, 15}       # DATA0, DATA2, DATA1, MDATA
 TOKEN_PIDS = {1, 4, 5, 9, 13}    # OUT, PING, SOF, IN, SETUP
@@ -62,15 +65,29 @@ SPEED_NAMES = {0: "low", 1: "full"}
 TRIGGER_NAMES = {0: "enabled", 1: "disabled"}
 LIMIT_NAMES = ["100", "200", "500", "1000", "2000", "5000", "10000", "unlimited"]
 LIMIT_VALUES = [100, 200, 500, 1000, 2000, 5000, 10000, 100000]
+END_STATUS_NAMES = {
+    0: "ok",
+    1: "invalid",
+    2: "paused",
+    3: "no_dump",
+    4: "eof",
+}
 
 CMD_GET_INFO = 0x01
 CMD_START_CAPTURE = 0x02
 CMD_STOP_CAPTURE = 0x03
-CMD_DUMP_BUFFER = 0x04
+CMD_DUMP_START = 0x04
+CMD_DUMP_CHUNK = 0x05
+CMD_DUMP_PAUSE = 0x06
+CMD_DUMP_RESUME = 0x07
+CMD_DUMP_ABORT = 0x08
 CMD_SET_SPEED = {0: 0x81, 1: 0x82}
 CMD_SET_TRIGGER = {0: 0x83, 1: 0x84}
 CMD_SET_FOLD = {0: 0x86, 1: 0x85}
 CMD_SET_LIMIT_BASE = 0x90
+
+DUMP_DEFAULT_CHUNK = 4096
+DUMP_MAX_CHUNK = 4096
 
 
 def _make_crc16_table():
@@ -97,6 +114,18 @@ class ProtocolError(Exception):
     pass
 
 
+class UserInterrupt(Exception):
+    pass
+
+
+_interrupt_requested = False
+
+
+def _sigint_handler(signum, frame):
+    global _interrupt_requested
+    _interrupt_requested = True
+
+
 def read_uleb128(buf, pos):
     value = 0
     shift = 0
@@ -115,13 +144,21 @@ def read_uleb128(buf, pos):
 
 
 class StreamDecoder:
-    """Incremental decoder for one or more concatenated response streams."""
+    """Incremental decoder for outer protocol responses and inner dump records."""
 
-    def __init__(self):
+    def __init__(self, expect_begin=True, speed=1):
         self.buf = bytearray()
-        self.expect_begin = True
+        self.expect_begin = expect_begin
         self.prev_time = 0
-        self.speed = 1
+        self.speed = speed
+        self.req_id = None
+
+    def start_body(self, speed):
+        self.buf.clear()
+        self.expect_begin = False
+        self.prev_time = 0
+        self.speed = speed
+        self.req_id = None
 
     def feed(self, data):
         self.buf.extend(data)
@@ -142,17 +179,24 @@ class StreamDecoder:
                 return None
             if idx:
                 del self.buf[:idx]
-            if len(self.buf) < 4:
+            if len(self.buf) < 5:
                 return None
             if self.buf[2] != PROTOCOL_VERSION:
                 del self.buf[0]
                 return self._try_parse()
-            speed = int(self.buf[3])
-            del self.buf[:4]
+            req_id = int(self.buf[3])
+            speed = int(self.buf[4])
+            del self.buf[:5]
             self.prev_time = 0
             self.speed = speed
+            self.req_id = req_id
             self.expect_begin = False
-            return {"type": "begin", "version": PROTOCOL_VERSION, "speed": speed}
+            return {
+                "type": "begin",
+                "version": PROTOCOL_VERSION,
+                "req_id": req_id,
+                "speed": speed,
+            }
 
         if not self.buf:
             return None
@@ -184,7 +228,6 @@ class StreamDecoder:
                 return None
             values = struct.unpack_from("<6I", self.buf, 1)
             del self.buf[:25]
-            self.expect_begin = True
             return {
                 "type": "summary",
                 "records": values[0],
@@ -200,7 +243,6 @@ class StreamDecoder:
                 return None
             values = struct.unpack_from("<7I", self.buf, 1)
             del self.buf[:29]
-            self.expect_begin = True
             return {
                 "type": "info",
                 "protocol_version": values[0],
@@ -219,6 +261,31 @@ class StreamDecoder:
             frames, pos = res
             del self.buf[:pos]
             return {"type": "folded", "frames": frames}
+
+        if tag == 0x06:
+            if len(self.buf) < 2:
+                return None
+            status = int(self.buf[1])
+            del self.buf[:2]
+            req_id = self.req_id
+            self.expect_begin = True
+            return {
+                "type": "end",
+                "req_id": req_id,
+                "status": status,
+                "status_name": END_STATUS_NAMES.get(status, str(status)),
+            }
+
+        if tag == 0x07:
+            res = read_uleb128(self.buf, 1)
+            if res is None:
+                return None
+            length, pos = res
+            if len(self.buf) < pos + length:
+                return None
+            data = bytes(self.buf[pos:pos + length])
+            del self.buf[:pos + length]
+            return {"type": "chunk", "data": data}
 
         if not (tag & 0x80):
             raise ProtocolError(f"invalid record tag 0x{tag:02x}")
@@ -259,7 +326,7 @@ class StreamDecoder:
             payload = bytes(self.buf[pos:pos + plen])
             pos += plen
 
-            if not is_error and pid in DATA_PIDS:
+            if pid in DATA_PIDS:
                 # DATA records omit the redundant CRC16; reconstruct it so
                 # downstream records contain the complete raw packet.
                 wire_crc = (~crc16_usb(payload)) & 0xffff
@@ -338,7 +405,7 @@ def format_record(rec, show_begin=False):
     typ = rec["type"]
     if typ == "begin":
         if show_begin:
-            return (f"BEGIN protocol={rec['version']} "
+            return (f"BEGIN protocol={rec['version']} req={rec['req_id']} "
                     f"speed={SPEED_NAMES.get(rec['speed'], rec['speed'])}")
         return None
     if typ == "packet":
@@ -369,12 +436,16 @@ def format_record(rec, show_begin=False):
             f"{rec['resets']} resets, {rec['frames']} frames, "
             f"{rec['folded']} empty frames, speed={SPEED_NAMES.get(rec['speed'], rec['speed'])}"
         )
+    if typ == "end":
+        if rec["status"] == 0:
+            return None
+        return f"END: req={rec['req_id']} status={rec['status_name']}"
     return json.dumps(record_to_json(rec), sort_keys=True)
 
 
 def record_to_json(rec):
     out = dict(rec)
-    for key in ("raw", "payload"):
+    for key in ("raw", "payload", "data"):
         if key in out and isinstance(out[key], (bytes, bytearray)):
             out[key] = bytes(out[key]).hex()
     return out
@@ -393,14 +464,27 @@ def parse_file(path, args):
     try:
         with open(path, "rb") as f:
             decoder = StreamDecoder()
+            inner = None
+            inner_speed = None
             while True:
                 chunk = f.read(4096)
                 if not chunk:
                     break
                 for rec in decoder.feed(chunk):
-                    emit_record(rec, args, out_json)
-            if decoder.buf:
-                print(f"warning: {len(decoder.buf)} trailing undecoded bytes",
+                    if rec["type"] == "begin":
+                        continue
+                    if rec["type"] == "chunk":
+                        if inner is None or inner_speed != decoder.speed:
+                            inner = StreamDecoder(expect_begin=False)
+                            inner_speed = decoder.speed
+                            inner.start_body(inner_speed)
+                        for irec in inner.feed(rec["data"]):
+                            emit_record(irec, args, out_json)
+                    else:
+                        emit_record(rec, args, out_json)
+            trailing = len(decoder.buf) + (len(inner.buf) if inner else 0)
+            if trailing:
+                print(f"warning: {trailing} trailing undecoded bytes",
                       file=sys.stderr)
     finally:
         if out_json:
@@ -451,69 +535,82 @@ def is_timeout(exc):
     return "timeout" in str(exc).lower()
 
 
-def receive_response(dev, command, args, raw_file=None, out_json=None):
-    dev.write(EP_OUT, bytes((command,)), timeout=1000)
-    decoder = StreamDecoder()
-    stopping = False
-    stop_deadline = None
+def make_command(req_id, opcode, arg=0):
+    if not (0 <= req_id <= 0xff):
+        raise ValueError("req_id out of range")
+    if not (0 <= arg <= 0xffffff):
+        raise ValueError("arg out of range")
+    return bytes((
+        SYNC0, SYNC1, PROTOCOL_VERSION, req_id, opcode,
+        arg & 0xff, (arg >> 8) & 0xff, (arg >> 16) & 0xff,
+    ))
 
-    while True:
+
+class Device:
+    def __init__(self):
+        self.dev = open_usb_device()
+        self.decoder = StreamDecoder()
+        self.pending_records = deque()
+        self.next_req_id = 1
+        self.raw_file = None
+
+    def close(self):
+        close_usb_device(self.dev)
+
+    def alloc_req_id(self):
+        rid = self.next_req_id
+        self.next_req_id = (self.next_req_id + 1) & 0xff
+        if self.next_req_id == 0:
+            self.next_req_id = 1
+        return rid
+
+    def send(self, req_id, opcode, arg=0):
+        self.dev.write(EP_OUT, make_command(req_id, opcode, arg), timeout=1000)
+
+    def _read_once(self, timeout=200):
         try:
-            data = bytes(dev.read(EP_IN, 4096, timeout=200))
-        except KeyboardInterrupt:
-            if not stopping:
-                stopping = True
-                stop_deadline = time.monotonic() + 5.0
-                if command == CMD_START_CAPTURE:
-                    print("\nStopping capture...", file=sys.stderr)
-                    try:
-                        dev.write(EP_OUT, bytes((CMD_STOP_CAPTURE,)), timeout=1000)
-                    except Exception:
-                        pass
-                else:
-                    print("\nDraining dump...", file=sys.stderr)
-                continue
-            raise
+            data = bytes(self.dev.read(EP_IN, 4096, timeout=timeout))
         except Exception as e:
             if is_timeout(e):
-                if stopping and time.monotonic() > stop_deadline:
-                    break
-                continue
-            raise
-
-        if not data:
-            continue
-        if raw_file:
-            raw_file.write(data)
-        for rec in decoder.feed(data):
-            if not stopping:
-                emit_record(rec, args, out_json)
-            if rec["type"] in ("info", "summary"):
                 return
-    return
-
-
-def receive_info(dev, args, out_json=None, emit=True):
-    decoder = StreamDecoder()
-    while True:
-        try:
-            data = bytes(dev.read(EP_IN, 4096, timeout=500))
-        except Exception as e:
-            if is_timeout(e):
-                continue
+            if getattr(e, "errno", None) == 4:  # EINTR, retry
+                return
             raise
         if not data:
-            continue
-        for rec in decoder.feed(data):
-            if rec["type"] == "info":
-                if emit:
-                    emit_record(rec, args, out_json)
-                return rec
+            return
+        if self.raw_file is not None:
+            self.raw_file.write(data)
+        self.pending_records.extend(self.decoder.feed(data))
+
+    def next_outer_record(self):
+        while not self.pending_records:
+            if _interrupt_requested:
+                raise UserInterrupt()
+            self._read_once(200)
+        return self.pending_records.popleft()
 
 
 def read_info(dev, args, out_json=None, emit=True):
-    dev.write(EP_OUT, bytes((CMD_GET_INFO,)), timeout=1000)
-    return receive_info(dev, args, out_json, emit)
+    rid = dev.alloc_req_id()
+    dev.send(rid, CMD_GET_INFO)
+    info = None
+    while True:
+        rec = dev.next_outer_record()
+        if rec["type"] == "begin":
+            if rec["req_id"] != rid:
+                raise ProtocolError("unexpected response id")
+        elif rec["type"] == "end":
+            if rec["req_id"] != rid:
+                raise ProtocolError("unexpected response end id")
+            if rec["status"] != 0:
+                raise ProtocolError(
+                    f"GET_INFO failed: {rec['status_name']}")
+            break
+        elif rec["type"] == "info":
+            info = rec
+            if emit:
+                emit_record(rec, args, out_json)
+    return info
 
 
 def set_settings(dev, args, out_json=None):
@@ -535,25 +632,233 @@ def set_settings(dev, args, out_json=None):
         desired = LIMIT_NAMES.index(str(args.limit))
         targets.append((CMD_SET_LIMIT_BASE + desired, "limit", desired))
 
-    for cmd, field, wanted in targets:
+    for opcode, field, wanted in targets:
         if info[field] == wanted:
             continue
-        dev.write(EP_OUT, bytes((cmd,)), timeout=1000)
-        info = receive_info(dev, args, out_json, emit=False)
-        if info[field] != wanted:
+        rid = dev.alloc_req_id()
+        dev.send(rid, opcode)
+        new_info = None
+        while True:
+            rec = dev.next_outer_record()
+            if rec["type"] == "begin":
+                if rec["req_id"] != rid:
+                    raise ProtocolError("unexpected response id")
+            elif rec["type"] == "end":
+                if rec["req_id"] != rid:
+                    raise ProtocolError("unexpected response end id")
+                if rec["status"] != 0:
+                    raise ProtocolError(
+                        f"SET failed: {rec['status_name']}")
+                break
+            elif rec["type"] == "info":
+                new_info = rec
+        if new_info is None or new_info[field] != wanted:
             raise SystemExit(f"failed to set {field} to {wanted}")
+        info = new_info
 
     emit_record(info, args, out_json)
 
 
+def run_capture(dev, args, raw_file, out_json):
+    global _interrupt_requested
+    rid = dev.alloc_req_id()
+    dev.raw_file = raw_file
+    dev.send(rid, CMD_START_CAPTURE)
+
+    stopping = False
+    stop_rid = None
+    start_done = False
+    stop_done = False
+
+    while True:
+        try:
+            rec = dev.next_outer_record()
+        except UserInterrupt:
+            _interrupt_requested = False
+            if not stopping:
+                stopping = True
+                stop_rid = dev.alloc_req_id()
+                dev.send(stop_rid, CMD_STOP_CAPTURE)
+                print("\nStopping capture...", file=sys.stderr)
+                continue
+
+        typ = rec["type"]
+        if typ == "begin":
+            if rec["req_id"] == rid:
+                pass
+            elif stop_rid is not None and rec["req_id"] == stop_rid:
+                pass
+            else:
+                raise ProtocolError(f"unexpected response id {rec['req_id']}")
+        elif typ == "end":
+            if rec["req_id"] == rid:
+                start_done = True
+                if rec["status"] != 0:
+                    raise ProtocolError(
+                        f"START_CAPTURE failed: {rec['status_name']}")
+            elif stop_rid is not None and rec["req_id"] == stop_rid:
+                stop_done = True
+            else:
+                raise ProtocolError("unexpected response end id")
+            if start_done and (not stopping or stop_done):
+                break
+        elif not stopping:
+            emit_record(rec, args, out_json)
+
+
+def run_dump(dev, args, raw_file, out_json):
+    global _interrupt_requested
+    chunk_size = args.chunk_size
+    if chunk_size is None:
+        chunk_size = DUMP_DEFAULT_CHUNK
+    if chunk_size < 1 or chunk_size > DUMP_MAX_CHUNK:
+        raise SystemExit(f"chunk-size must be 1..{DUMP_MAX_CHUNK}")
+    window = max(1, min(args.window, 16))
+
+    dev.raw_file = raw_file
+    rid = dev.alloc_req_id()
+    dev.send(rid, CMD_DUMP_START)
+
+    speed = 1
+    while True:
+        rec = dev.next_outer_record()
+        if rec["type"] == "begin":
+            if rec["req_id"] != rid:
+                raise ProtocolError("unexpected DUMP_START response id")
+            speed = rec["speed"]
+        elif rec["type"] == "end":
+            if rec["req_id"] != rid:
+                raise ProtocolError("unexpected DUMP_START end id")
+            if rec["status"] != 0:
+                raise ProtocolError(
+                    f"DUMP_START failed: {rec['status_name']}")
+            break
+        elif rec["type"] == "chunk":
+            raise ProtocolError("unexpected chunk in DUMP_START response")
+
+    inner = StreamDecoder(expect_begin=False)
+    inner.start_body(speed)
+
+    # Pending responses in command order: (kind, req_id, [pause_done])
+    pending = deque()
+    done = False
+    stopping = False
+    pause_hold = False
+    pause_after = args.pause_after
+    pause_done = False
+    pause_rid = None
+    resume_rid = None
+    abort_rid = None
+    chunks_completed = 0
+
+    def send_chunk():
+        if done or stopping or pause_hold or pause_after_pending[0]:
+            return
+        cid = dev.alloc_req_id()
+        dev.send(cid, CMD_DUMP_CHUNK, chunk_size)
+        pending.append(("chunk", cid))
+
+    # Small mutable flag so send_chunk can stop when a pause is due.
+    pause_after_pending = [pause_after is not None and pause_after <= 0]
+
+    def refill():
+        while len(pending) < window and not done and not stopping \
+                and not pause_hold and not pause_after_pending[0]:
+            send_chunk()
+
+    refill()
+
+    while pending or (not done and not stopping):
+        try:
+            rec = dev.next_outer_record()
+        except UserInterrupt:
+            _interrupt_requested = False
+            if not stopping:
+                stopping = True
+                abort_rid = dev.alloc_req_id()
+                dev.send(abort_rid, CMD_DUMP_ABORT)
+                pending.append(("abort", abort_rid))
+                print("\nAborting dump...", file=sys.stderr)
+                continue
+
+        typ = rec["type"]
+        if typ == "begin":
+            if not pending:
+                raise ProtocolError("response without pending command")
+            if rec["req_id"] != pending[0][1]:
+                raise ProtocolError(
+                    f"out-of-order response {rec['req_id']} != {pending[0][1]}")
+        elif typ == "chunk":
+            if not pending or pending[0][0] != "chunk":
+                raise ProtocolError("unexpected chunk record")
+            if not stopping:
+                for irec in inner.feed(rec["data"]):
+                    emit_record(irec, args, out_json)
+                    if irec["type"] == "summary":
+                        done = True
+        elif typ == "end":
+            if not pending or rec["req_id"] != pending[0][1]:
+                raise ProtocolError("unexpected response end")
+            kind, crid = pending.popleft()
+            status = rec["status"]
+            if kind == "chunk":
+                if status not in (0, 4):
+                    raise ProtocolError(
+                        f"DUMP_CHUNK failed: {rec['status_name']}")
+                if not stopping:
+                    chunks_completed += 1
+                    if status == 0 and not done:
+                        if pause_after is not None and not pause_done \
+                                and chunks_completed >= pause_after:
+                            pause_after_pending[0] = True
+                            pause_hold = True
+                            pause_rid = dev.alloc_req_id()
+                            dev.send(pause_rid, CMD_DUMP_PAUSE)
+                            pending.append(("pause", pause_rid))
+                        else:
+                            refill()
+            elif kind == "pause":
+                if status != 0:
+                    raise ProtocolError(f"DUMP_PAUSE failed: {rec['status_name']}")
+                if not stopping:
+                    time.sleep(max(0, args.pause_ms) / 1000.0)
+                    resume_rid = dev.alloc_req_id()
+                    dev.send(resume_rid, CMD_DUMP_RESUME)
+                    pending.append(("resume", resume_rid))
+            elif kind == "resume":
+                if status != 0:
+                    raise ProtocolError(f"DUMP_RESUME failed: {rec['status_name']}")
+                pause_hold = False
+                pause_done = True
+                pause_after_pending[0] = False
+                if not done and not stopping:
+                    refill()
+            elif kind == "abort":
+                if status not in (0, 3):
+                    raise ProtocolError(f"DUMP_ABORT failed: {rec['status_name']}")
+                # Leave stopping set: the abort response is the final one.
+        if stopping and not pending:
+            break
+        if pause_after_pending[0] and not pause_hold:
+            pause_after_pending[0] = False
+            refill()
+
+
 def run_device_command(args):
-    dev = open_usb_device()
+    global _interrupt_requested
+    old_handler = None
+    if hasattr(signal, "SIGINT"):
+        old_handler = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _sigint_handler)
+    _interrupt_requested = False
+    dev = Device()
     raw_file = open(args.raw, "wb") if getattr(args, "raw", None) else None
     out_json = open(args.json, "w", encoding="utf-8") if args.json else None
     try:
-        if args.cmd in ("capture", "dump"):
-            cmd = CMD_START_CAPTURE if args.cmd == "capture" else CMD_DUMP_BUFFER
-            receive_response(dev, cmd, args, raw_file, out_json)
+        if args.cmd == "capture":
+            run_capture(dev, args, raw_file, out_json)
+        elif args.cmd == "dump":
+            run_dump(dev, args, raw_file, out_json)
         elif args.cmd == "info":
             read_info(dev, args, out_json)
         elif args.cmd == "set":
@@ -563,7 +868,9 @@ def run_device_command(args):
             raw_file.close()
         if out_json:
             out_json.close()
-        close_usb_device(dev)
+        dev.close()
+        if old_handler is not None:
+            signal.signal(signal.SIGINT, old_handler)
 
 
 def build_parser():
@@ -592,10 +899,19 @@ def build_parser():
     sp.add_argument("--limit", choices=LIMIT_NAMES)
     add_common_opts(sp)
 
-    for name, help_text in (("capture", "start capture and receive stream"),
-                            ("dump", "receive current capture buffer")):
-        sp = sub.add_parser(name, help=help_text)
-        add_stream_opts(sp)
+    sp = sub.add_parser("capture", help="start capture and receive stream")
+    add_stream_opts(sp)
+
+    sp = sub.add_parser("dump", help="dump buffered capture in chunks")
+    add_stream_opts(sp)
+    sp.add_argument("--chunk-size", type=int, default=DUMP_DEFAULT_CHUNK,
+                    metavar="N", help="maximum record bytes per chunk")
+    sp.add_argument("--window", type=int, default=4, metavar="N",
+                    help="number of pipelined chunk requests in flight")
+    sp.add_argument("--pause-after", type=int, default=None, metavar="N",
+                    help="send DUMP_PAUSE after N chunks (testing)")
+    sp.add_argument("--pause-ms", type=int, default=100, metavar="MS",
+                    help="pause duration for --pause-after")
 
     sp = sub.add_parser("parse", help="decode a saved raw protocol stream file")
     sp.add_argument("file")

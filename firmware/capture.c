@@ -15,6 +15,7 @@
 #include "hal_gpio.h"
 #include "pio_asm.h"
 #include "capture.h"
+#include "command.h"
 #include "stream.h"
 #include "globals.h"
 
@@ -372,15 +373,20 @@ int capture_limit_value(void)
 }
 
 //-----------------------------------------------------------------------------
-static int poll_cmd(void)
+static bool take_stop_command(stream_cmd_t *stop_cmd)
 {
-  if (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS)
-    return sio_hw->fifo_rd;
-  return 0;
+  stream_cmd_t cmd;
+
+  if (!command_ring_peek(&cmd) || cmd.opcode != StreamCmd_StopCapture)
+    return false;
+
+  command_ring_consume();
+  *stop_cmd = cmd;
+  return true;
 }
 
 //-----------------------------------------------------------------------------
-static bool wait_for_trigger(void)
+static bool wait_for_trigger(stream_cmd_t *stop_cmd)
 {
   if (!g_buffer_info.trigger)
     return true;
@@ -389,7 +395,7 @@ static bool wait_for_trigger(void)
 
   while (1)
   {
-    if (poll_cmd() == StreamCmd_StopCapture)
+    if (take_stop_command(stop_cmd))
       return false;
 
     if (HAL_GPIO_TRIGGER_read() == 0)
@@ -398,9 +404,17 @@ static bool wait_for_trigger(void)
 }
 
 //-----------------------------------------------------------------------------
-static void capture_buffer(void)
+static void capture_buffer(stream_cmd_t *start_cmd)
 {
   int index, packet;
+  stream_cmd_t stop_cmd;
+  bool stopped = false;
+
+  stop_cmd.req_id = 0;
+  stop_cmd.opcode = 0;
+  stop_cmd.arg = 0;
+
+  stream_dump_abort();
 
   HAL_GPIO_DP_init();
   HAL_GPIO_DM_init();
@@ -539,12 +553,18 @@ static void capture_buffer(void)
 
   set_error(false);
 
-  stream_response_begin(g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
+  stream_response_begin(start_cmd->req_id,
+      g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
 
-  if (!wait_for_trigger())
+  if (!wait_for_trigger(&stop_cmd))
   {
+    stopped = true;
     stream_event(StreamEvent_CaptureStopped);
     stream_send_summary();
+    stream_response_end(StreamStatus_Ok);
+    stream_response_begin(stop_cmd.req_id,
+        g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
+    stream_response_end(StreamStatus_Ok);
     return;
   }
 
@@ -617,23 +637,36 @@ static void capture_buffer(void)
       }
     }
 
-    if (poll_cmd() == StreamCmd_StopCapture)
+    if (take_stop_command(&stop_cmd))
+    {
+      stopped = true;
       break;
+    }
   }
 
   stream_event(StreamEvent_CaptureStopped);
 
   process_buffer();
   stream_buffer();
+  stream_send_summary();
+  stream_response_end(StreamStatus_Ok);
+
+  if (stopped)
+  {
+    stream_response_begin(stop_cmd.req_id,
+        g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
+    stream_response_end(StreamStatus_Ok);
+  }
 }
 
 //-----------------------------------------------------------------------------
-static void set_setting(int *value, int new_value)
+static void set_setting(int *value, int new_value, uint8_t req_id)
 {
   *value = new_value;
 
-  stream_response_begin(g_capture_speed);
+  stream_response_begin(req_id, g_capture_speed);
   stream_send_info();
+  stream_response_end(StreamStatus_Ok);
 }
 
 //-----------------------------------------------------------------------------
@@ -644,36 +677,110 @@ static void core1_main(void)
 
   while (1)
   {
-    int cmd = poll_cmd();
+    stream_cmd_t cmd;
 
-    if (cmd == StreamCmd_StartCapture)
+    if (!command_ring_peek(&cmd))
+      continue;
+
+    command_ring_consume();
+
+    switch (cmd.opcode)
     {
-      capture_buffer();
+      case StreamCmd_GetInfo:
+      {
+        stream_response_begin(cmd.req_id, g_capture_speed);
+        stream_send_info();
+        stream_response_end(StreamStatus_Ok);
+      } break;
+
+      case StreamCmd_StartCapture:
+      {
+        capture_buffer(&cmd);
+      } break;
+
+      case StreamCmd_StopCapture:
+      {
+        stream_response_begin(cmd.req_id,
+            g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
+        stream_response_end(StreamStatus_Ok);
+      } break;
+
+      case StreamCmd_DumpStart:
+      {
+        stream_dump_begin();
+        stream_response_begin(cmd.req_id,
+            g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
+        stream_response_end(StreamStatus_Ok);
+      } break;
+
+      case StreamCmd_DumpChunk:
+      {
+        stream_send_dump_chunk(cmd.req_id, cmd.arg);
+      } break;
+
+      case StreamCmd_DumpPause:
+      {
+        stream_response_begin(cmd.req_id,
+            g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
+        bool ok = stream_dump_set_paused(true);
+        stream_response_end(ok ? StreamStatus_Ok : StreamStatus_NoDump);
+      } break;
+
+      case StreamCmd_DumpResume:
+      {
+        stream_response_begin(cmd.req_id,
+            g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
+        bool ok = stream_dump_set_paused(false);
+        stream_response_end(ok ? StreamStatus_Ok : StreamStatus_NoDump);
+      } break;
+
+      case StreamCmd_DumpAbort:
+      {
+        bool was_active = stream_dump_is_active();
+        stream_dump_abort();
+        stream_response_begin(cmd.req_id,
+            g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
+        stream_response_end(was_active ? StreamStatus_Ok : StreamStatus_NoDump);
+      } break;
+
+      case StreamCmd_SetSpeedLow:
+        set_setting(&g_capture_speed, CaptureSpeed_Low, cmd.req_id);
+        break;
+
+      case StreamCmd_SetSpeedFull:
+        set_setting(&g_capture_speed, CaptureSpeed_Full, cmd.req_id);
+        break;
+
+      case StreamCmd_SetTriggerOn:
+        set_setting(&g_capture_trigger, CaptureTrigger_Enabled, cmd.req_id);
+        break;
+
+      case StreamCmd_SetTriggerOff:
+        set_setting(&g_capture_trigger, CaptureTrigger_Disabled, cmd.req_id);
+        break;
+
+      case StreamCmd_SetFoldOn:
+        set_setting(&g_stream_fold, StreamFold_Enabled, cmd.req_id);
+        break;
+
+      case StreamCmd_SetFoldOff:
+        set_setting(&g_stream_fold, StreamFold_Disabled, cmd.req_id);
+        break;
+
+      default:
+      {
+        if (cmd.opcode >= StreamCmd_SetLimitBase &&
+            cmd.opcode < StreamCmd_SetLimitBase + CaptureLimitCount)
+        {
+          set_setting(&g_capture_limit, cmd.opcode - StreamCmd_SetLimitBase, cmd.req_id);
+        }
+        else
+        {
+          stream_response_begin(cmd.req_id, g_capture_speed);
+          stream_response_end(StreamStatus_Invalid);
+        }
+      } break;
     }
-    else if (cmd == StreamCmd_DumpBuffer)
-    {
-      stream_response_begin(g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
-      stream_buffer();
-    }
-    else if (cmd == StreamCmd_GetInfo)
-    {
-      stream_response_begin(g_capture_speed);
-      stream_send_info();
-    }
-    else if (cmd == StreamCmd_SetSpeedLow)
-      set_setting(&g_capture_speed, CaptureSpeed_Low);
-    else if (cmd == StreamCmd_SetSpeedFull)
-      set_setting(&g_capture_speed, CaptureSpeed_Full);
-    else if (cmd == StreamCmd_SetTriggerOn)
-      set_setting(&g_capture_trigger, CaptureTrigger_Enabled);
-    else if (cmd == StreamCmd_SetTriggerOff)
-      set_setting(&g_capture_trigger, CaptureTrigger_Disabled);
-    else if (cmd == StreamCmd_SetFoldOn)
-      set_setting(&g_stream_fold, StreamFold_Enabled);
-    else if (cmd == StreamCmd_SetFoldOff)
-      set_setting(&g_stream_fold, StreamFold_Disabled);
-    else if (cmd >= StreamCmd_SetLimitBase && cmd < StreamCmd_SetLimitBase + CaptureLimitCount)
-      set_setting(&g_capture_limit, cmd - StreamCmd_SetLimitBase);
   }
 }
 
@@ -681,12 +788,8 @@ static void core1_main(void)
 void capture_init(void)
 {
   g_buffer_info.fs = (g_capture_speed == CaptureSpeed_Full);
+  // A debugger can leave core 1 halted in the boot ROM across a soft reset.
+  // Reset core 1 explicitly before launching so it always starts cleanly.
+  multicore_reset_core1();
   multicore_launch_core1(core1_main);
-}
-
-//-----------------------------------------------------------------------------
-void capture_command(int cmd)
-{
-  if (sio_hw->fifo_st & SIO_FIFO_ST_RDY_BITS)
-    sio_hw->fifo_wr = cmd;
 }
