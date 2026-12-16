@@ -7,8 +7,12 @@ raw protocol stream or decoded JSON lines for further analysis.
 
 ## Install dependencies and udev rule
 
+Create a project-local virtual environment (do not install into system Python):
+
 ```sh
-pip install pyusb
+python3 -m venv .venv
+.venv/bin/pip install -r tools/requirements.txt
+
 sudo cp tools/99-usb-sniffer-lite.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger
@@ -21,22 +25,22 @@ Zadig).
 
 ```sh
 # Query device settings
-python3 tools/usbsniffer.py info
+.venv/bin/python tools/usbsniffer.py info
 
 # Configure speed/trigger/limit
-python3 tools/usbsniffer.py set --speed full --trigger disabled --limit 1000
+.venv/bin/python tools/usbsniffer.py set --speed full --trigger disabled --limit 1000
 
 # Start a capture, print decoded packets, save raw stream and JSONL
-python3 tools/usbsniffer.py capture --raw capture.raw --json capture.jsonl
+.venv/bin/python tools/usbsniffer.py capture --raw capture.raw --json capture.jsonl
 
 # Dump the current capture buffer
-python3 tools/usbsniffer.py dump --raw dump.raw
+.venv/bin/python tools/usbsniffer.py dump --raw dump.raw
 
 # Decode a previously saved raw protocol stream
-python3 tools/usbsniffer.py parse capture.raw
+.venv/bin/python tools/usbsniffer.py parse capture.raw
 
 # Only save decoded JSON lines
-python3 tools/usbsniffer.py dump --json dump.jsonl --no-print
+.venv/bin/python tools/usbsniffer.py dump --json dump.jsonl --no-print
 ```
 
 Press `Ctrl+C` during `capture` to send the stop command (`p`) and drain the

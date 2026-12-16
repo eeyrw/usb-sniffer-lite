@@ -86,16 +86,18 @@ Schematics and Gerber files are available in the [hardware](hardware/) directory
 A Python receiver/decoder is included in [`tools/usbsniffer.py`](tools/usbsniffer.py):
 
 ```sh
-pip install pyusb
+python3 -m venv .venv
+.venv/bin/pip install -r tools/requirements.txt
+
 sudo cp tools/99-usb-sniffer-lite.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 
-python3 tools/usbsniffer.py info
-python3 tools/usbsniffer.py set --speed full --trigger disabled --limit 1000
-python3 tools/usbsniffer.py capture --raw capture.raw --json capture.jsonl
-python3 tools/usbsniffer.py dump --raw dump.raw
-python3 tools/usbsniffer.py parse capture.raw
+.venv/bin/python tools/usbsniffer.py info
+.venv/bin/python tools/usbsniffer.py set --speed full --trigger disabled --limit 1000
+.venv/bin/python tools/usbsniffer.py capture --raw capture.raw --json capture.jsonl
+.venv/bin/python tools/usbsniffer.py dump --raw dump.raw
+.venv/bin/python tools/usbsniffer.py parse capture.raw
 ```
 
 See [`tools/README.md`](tools/README.md) for details. The udev rule gives
