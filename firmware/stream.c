@@ -44,14 +44,14 @@ static void stream_put_uleb128(uint32_t v)
 }
 
 //-----------------------------------------------------------------------------
-void stream_response_begin(void)
+void stream_response_begin(int speed)
 {
   g_stream_prev_time = 0;
 
   stream_putc(STREAM_SYNC0);
   stream_putc(STREAM_SYNC1);
   stream_putc(STREAM_PROTOCOL_VERSION);
-  stream_putc(g_capture_speed);
+  stream_putc(speed);
 }
 
 //-----------------------------------------------------------------------------

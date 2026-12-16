@@ -67,7 +67,7 @@ typedef struct PACK
 /*- Prototypes --------------------------------------------------------------*/
 void stream_putc(uint8_t c);
 void stream_write(const void *data, int size);
-void stream_response_begin(void);
+void stream_response_begin(int speed);
 void stream_event(int event);
 void stream_send_info(void);
 void stream_send_summary(void);

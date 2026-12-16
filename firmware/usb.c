@@ -8,6 +8,8 @@
 #include "hardware/address_mapped.h"
 #include "hardware/resets.h"
 #include "hardware/structs/usb.h"
+#include "hardware/structs/timer.h"
+#include "pico/platform.h"
 #include "utils.h"
 #include "usb.h"
 #include "usb_std.h"
@@ -207,10 +209,7 @@ static void usb_start_in_transfer(int ep, int size)
   usb_ep[ep].in_pid ^= 1;
 
   usb_dpram->ep_buf_ctrl[ep].in = v;
-  asm("nop");
-  asm("nop");
-  asm("nop");
-  asm("nop");
+  busy_wait_at_least_cycles(12);
   usb_dpram->ep_buf_ctrl[ep].in = v | USB_BUF_CTRL_AVAIL;
 }
 
@@ -221,10 +220,7 @@ static void usb_start_out_transfer(int ep, int size)
   usb_ep[ep].out_pid ^= 1;
 
   usb_dpram->ep_buf_ctrl[ep].out = v;
-  asm("nop");
-  asm("nop");
-  asm("nop");
-  asm("nop");
+  busy_wait_at_least_cycles(12);
   usb_dpram->ep_buf_ctrl[ep].out = v | USB_BUF_CTRL_AVAIL;
 }
 
@@ -246,12 +242,28 @@ void usb_recv(int ep, uint8_t *data, int size)
 }
 
 //-----------------------------------------------------------------------------
+static bool usb_wait_ep0_in(void)
+{
+  uint32_t start = timer_hw->timelr;
+
+  while (0 == (usb_hw->buf_status & USB_BUFF_STATUS_EP0_IN_BITS))
+  {
+    if (usb_hw->sie_status & USB_SIE_STATUS_BUS_RESET_BITS)
+      return false;
+
+    if ((uint32_t)(timer_hw->timelr - start) > 500000)
+      return false;
+  }
+
+  usb_hw->buf_status = USB_BUFF_STATUS_EP0_IN_BITS;
+  return true;
+}
+
+//-----------------------------------------------------------------------------
 void usb_control_send_zlp(void)
 {
   usb_start_in_transfer(0, 0);
-
-  while (0 == (usb_hw->buf_status & USB_BUFF_STATUS_EP0_IN_BITS));
-  usb_hw->buf_status = USB_BUFF_STATUS_EP0_IN_BITS;
+  usb_wait_ep0_in();
 }
 
 //-----------------------------------------------------------------------------
@@ -274,8 +286,8 @@ void usb_control_send(uint8_t *data, int size)
 
     usb_start_in_transfer(0, transfer_size);
 
-    while (0 == (usb_hw->buf_status & USB_BUFF_STATUS_EP0_IN_BITS));
-    usb_hw->buf_status = USB_BUFF_STATUS_EP0_IN_BITS;
+    if (!usb_wait_ep0_in())
+      return;
 
     size -= transfer_size;
     data += transfer_size;
@@ -360,7 +372,7 @@ void usb_task(void)
             usb_ep[ep].out_data[i] = usb_ep[ep].out_buf[i];
         }
 
-        usb_recv_callback(ep, size);
+        usb_recv_callback(ep, copy);
       }
 
       flags >>= 2;

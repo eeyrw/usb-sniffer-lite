@@ -410,14 +410,17 @@ def receive_response(dev, command, args, raw_file=None, out_json=None):
         try:
             data = bytes(dev.read(EP_IN, 4096, timeout=200))
         except KeyboardInterrupt:
-            if command == "s" and not stopping:
+            if not stopping:
                 stopping = True
                 stop_deadline = time.monotonic() + 5.0
-                print("\nStopping capture...", file=sys.stderr)
-                try:
-                    dev.write(EP_OUT, b"p", timeout=1000)
-                except Exception:
-                    pass
+                if command == "s":
+                    print("\nStopping capture...", file=sys.stderr)
+                    try:
+                        dev.write(EP_OUT, b"p", timeout=1000)
+                    except Exception:
+                        pass
+                else:
+                    print("\nDraining dump...", file=sys.stderr)
                 continue
             raise
         except Exception as e:
@@ -524,27 +527,30 @@ def build_parser():
         description="USB Sniffer Lite (RP2040) PC-side binary stream receiver")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    def add_output_opts(sp):
-        sp.add_argument("--raw", metavar="FILE",
-                        help="save raw binary protocol stream to FILE")
+    def add_common_opts(sp):
         sp.add_argument("--json", metavar="FILE",
                         help="save decoded records as JSON lines to FILE")
         sp.add_argument("--no-print", action="store_true",
                         help="do not print decoded records to stdout")
 
+    def add_stream_opts(sp):
+        add_common_opts(sp)
+        sp.add_argument("--raw", metavar="FILE",
+                        help="save raw binary protocol stream to FILE")
+
     sp = sub.add_parser("info", help="query device configuration")
-    add_output_opts(sp)
+    add_common_opts(sp)
 
     sp = sub.add_parser("set", help="change capture settings")
     sp.add_argument("--speed", choices=("low", "full"))
     sp.add_argument("--trigger", choices=("enabled", "disabled"))
     sp.add_argument("--limit", choices=LIMIT_NAMES)
-    add_output_opts(sp)
+    add_common_opts(sp)
 
     for name, help_text in (("capture", "start capture and receive stream"),
                             ("dump", "receive current capture buffer")):
         sp = sub.add_parser(name, help=help_text)
-        add_output_opts(sp)
+        add_stream_opts(sp)
 
     sp = sub.add_parser("parse", help="decode a saved raw protocol stream file")
     sp.add_argument("file")

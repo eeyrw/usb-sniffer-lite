@@ -258,6 +258,11 @@ static void process_packet(int size)
     else if (crc16_usb(&out_data[2], out_size-2) != 0xb001)
       error |= CAPTURE_ERROR_CRC;
   }
+  else if (pid == Pid_Ack || pid == Pid_Nak || pid == Pid_Stall || pid == Pid_Nyet || pid == Pid_PreErr)
+  {
+    if (out_size != 2)
+      error |= CAPTURE_ERROR_SIZE;
+  }
 
   handle_folding(pid, error);
 
@@ -293,7 +298,6 @@ static void process_buffer(void)
   for (int i = 0; i < g_buffer_info.count; i++)
   {
     uint32_t size = g_buffer[g_rd_ptr];
-    uint32_t time = start_time(g_buffer[g_rd_ptr+1], size);
 
     if (size > 0xffff)
     {
@@ -301,6 +305,8 @@ static void process_buffer(void)
       out_count = 0;
       break;
     }
+
+    uint32_t time = start_time(g_buffer[g_rd_ptr+1], size);
 
     g_buffer[g_wr_ptr+1] = time - time_offset;
     g_rd_ptr += 2;
@@ -532,7 +538,7 @@ static void capture_buffer(void)
 
   set_error(false);
 
-  stream_response_begin();
+  stream_response_begin(g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
 
   if (!wait_for_trigger())
   {
@@ -546,22 +552,42 @@ static void capture_buffer(void)
   hw_set_bits(&pio1_hw->ctrl, (1u << 0));
   hw_set_bits(&pio0_hw->ctrl, (1u << 0));
 
+  // PIO1 synchronizes capture start to a packet EOP (SE0). If the bus is
+  // already idle when capture starts, there is no EOP until the first packet
+  // has already been missed. Detect a sustained no-transition idle/reset
+  // period here and start PIO0 immediately so the first packet is captured as
+  // well.
+  const uint32_t line_mask = (1u << DP_INDEX) | (1u << DM_INDEX);
+  const uint32_t idle_threshold_us = g_buffer_info.fs ? 2 : 6;
+  uint32_t last_pins = sio_hw->gpio_in & line_mask;
+  uint32_t last_change = timer_hw->timelr;
+  bool bus_started = false;
+  bool start_forced = false;
+
   while (1)
   {
     if (0 == (pio0_hw->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + 0))))
     {
       uint32_t v = pio0_hw->rxf[0];
+      bus_started = true;
 
       if (v & 0x80000000)
       {
+        if (packet + 1 >= BUFFER_SIZE)
+          break;
+
         g_buffer[packet+0] = 0xffffffff - v;
         g_buffer[packet+1] = timer_hw->timelr;
         g_buffer_info.count++;
-        packet = index;
-        index += 2;
 
         if (g_buffer_info.count == g_buffer_info.limit)
           break;
+
+        if (index + 1 >= BUFFER_SIZE)
+          break;
+
+        packet = index;
+        index += 2;
       }
       else
       {
@@ -569,6 +595,24 @@ static void capture_buffer(void)
           g_buffer[index++] = v;
         else
           break;
+      }
+    }
+
+    if (!bus_started && !start_forced)
+    {
+      uint32_t pins = sio_hw->gpio_in & line_mask;
+      uint32_t now = timer_hw->timelr;
+
+      if (pins != last_pins)
+      {
+        last_pins = pins;
+        last_change = now;
+      }
+      else if ((uint32_t)(now - last_change) >= idle_threshold_us)
+      {
+        // Bus is idle (or in reset): assert START directly through PIO1.
+        pio1_hw->sm[0].instr = OP_SET | SET_DST_PINS | SET_DATA(1);
+        start_forced = true;
       }
     }
 
@@ -590,7 +634,7 @@ static void change_setting(int *value, int count)
   if (*value == count)
     *value = 0;
 
-  stream_response_begin();
+  stream_response_begin(g_capture_speed);
   stream_send_info();
 }
 
@@ -610,12 +654,12 @@ static void core1_main(void)
     }
     else if (cmd == 'b')
     {
-      stream_response_begin();
+      stream_response_begin(g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
       stream_buffer();
     }
     else if (cmd == 'h' || cmd == 'i')
     {
-      stream_response_begin();
+      stream_response_begin(g_capture_speed);
       stream_send_info();
     }
     else if (cmd == 'e')
@@ -630,6 +674,7 @@ static void core1_main(void)
 //-----------------------------------------------------------------------------
 void capture_init(void)
 {
+  g_buffer_info.fs = (g_capture_speed == CaptureSpeed_Full);
   multicore_launch_core1(core1_main);
 }
 

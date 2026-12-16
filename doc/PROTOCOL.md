@@ -41,7 +41,7 @@ A5 5A 01 <speed>
 
 * `A5 5A` — response sync marker
 * `01` — protocol version
-* `<speed>` — `0` = Low Speed, `1` = Full Speed
+* `<speed>` — `0` = Low Speed, `1` = Full Speed (for `b` dumps this is the speed of the captured buffer)
 
 The response is a sequence of compact records. There is no per-record magic or
 checksum: USB bulk transfers already have link-level CRC and retry, and the

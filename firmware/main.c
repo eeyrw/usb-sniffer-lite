@@ -32,6 +32,7 @@ HAL_GPIO_PIN(LED_R, 0, 26, GPIO_FUNC_SIO)
 static uint8_t app_recv_buffer[USB_BUFFER_SIZE];
 static uint8_t app_send_buffer[USB_BUFFER_SIZE];
 static int app_send_buffer_ptr = 0;
+static bool app_send_zlp = false;
 static bool app_send_pending = false;
 static bool app_recv_pending = false;
 static bool app_configured = false;
@@ -107,6 +108,7 @@ static void send_buffer(void)
 {
   usb_send(USB_VENDOR_EP_SEND, app_send_buffer, app_send_buffer_ptr);
 
+  app_send_zlp = (USB_BUFFER_SIZE == app_send_buffer_ptr);
   app_send_pending = true;
   app_send_buffer_ptr = 0;
 }
@@ -150,8 +152,15 @@ static void send_timer_task(void)
 {
   if (send_timeout())
   {
-    if (!app_send_pending && app_send_buffer_ptr)
+    if (app_send_pending)
+    {
+      // Retry after the outstanding IN transfer completes.
+      reset_send_timeout();
+    }
+    else if (app_send_zlp || app_send_buffer_ptr)
+    {
       send_buffer();
+    }
   }
 }
 
@@ -160,6 +169,7 @@ void usb_configuration_callback(int config)
 {
   app_configured = (config != 0);
   app_send_pending = false;
+  app_send_zlp = false;
   app_send_buffer_ptr = 0;
   app_recv_pending = false;
 
