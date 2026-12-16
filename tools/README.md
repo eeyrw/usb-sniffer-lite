@@ -27,8 +27,8 @@ Zadig).
 # Query device settings
 .venv/bin/python tools/usbsniffer.py info
 
-# Configure speed/trigger/limit
-.venv/bin/python tools/usbsniffer.py set --speed full --trigger disabled --limit 1000
+# Configure speed/trigger/fold/limit
+.venv/bin/python tools/usbsniffer.py set --speed full --trigger disabled --fold disabled --limit 1000
 
 # Start a capture, print decoded packets, save raw stream and JSONL
 .venv/bin/python tools/usbsniffer.py capture --raw capture.raw --json capture.jsonl

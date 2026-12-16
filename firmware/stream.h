@@ -11,7 +11,7 @@
 /*- Definitions -------------------------------------------------------------*/
 #define STREAM_SYNC0              0xa5
 #define STREAM_SYNC1              0x5a
-#define STREAM_PROTOCOL_VERSION   1
+#define STREAM_PROTOCOL_VERSION   2
 
 enum
 {
@@ -20,6 +20,7 @@ enum
   StreamTag_Event   = 0x02,
   StreamTag_Summary = 0x03,
   StreamTag_Info    = 0x04,
+  StreamTag_Folded  = 0x05,
 
   StreamTag_Packet  = 0x80,
   StreamTag_Error   = 0x40,
@@ -43,6 +44,23 @@ enum
   StreamFlag_SIZE  = (1 << 5),
 };
 
+// Single-byte bulk OUT commands.
+enum
+{
+  StreamCmd_GetInfo          = 0x01,
+  StreamCmd_StartCapture     = 0x02,
+  StreamCmd_StopCapture      = 0x03,
+  StreamCmd_DumpBuffer       = 0x04,
+
+  StreamCmd_SetSpeedLow      = 0x81,
+  StreamCmd_SetSpeedFull     = 0x82,
+  StreamCmd_SetTriggerOn     = 0x83,
+  StreamCmd_SetTriggerOff    = 0x84,
+  StreamCmd_SetFoldOn        = 0x85,
+  StreamCmd_SetFoldOff       = 0x86,
+  StreamCmd_SetLimitBase     = 0x90, // 0x90..0x97 -> CaptureLimit enum
+};
+
 /*- Types -------------------------------------------------------------------*/
 typedef struct PACK
 {
@@ -52,6 +70,7 @@ typedef struct PACK
   uint32_t limit;
   uint32_t limit_packets;
   uint32_t buffer_size;
+  uint32_t fold;
 } stream_info_t;
 
 typedef struct PACK

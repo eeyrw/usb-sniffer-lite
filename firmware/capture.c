@@ -93,6 +93,7 @@ buffer_info_t g_buffer_info;
 int g_capture_speed   = CaptureSpeed_Full;
 int g_capture_trigger = CaptureTrigger_Disabled;
 int g_capture_limit   = CaptureLimit_Unlimited;
+int g_stream_fold    = StreamFold_Disabled;
 
 static int g_rd_ptr    = 0;
 static int g_wr_ptr    = 0;
@@ -388,7 +389,7 @@ static bool wait_for_trigger(void)
 
   while (1)
   {
-    if (poll_cmd() == 'p')
+    if (poll_cmd() == StreamCmd_StopCapture)
       return false;
 
     if (HAL_GPIO_TRIGGER_read() == 0)
@@ -616,7 +617,7 @@ static void capture_buffer(void)
       }
     }
 
-    if (poll_cmd() == 'p')
+    if (poll_cmd() == StreamCmd_StopCapture)
       break;
   }
 
@@ -627,12 +628,9 @@ static void capture_buffer(void)
 }
 
 //-----------------------------------------------------------------------------
-static void change_setting(int *value, int count)
+static void set_setting(int *value, int new_value)
 {
-  (*value)++;
-
-  if (*value == count)
-    *value = 0;
+  *value = new_value;
 
   stream_response_begin(g_capture_speed);
   stream_send_info();
@@ -648,26 +646,34 @@ static void core1_main(void)
   {
     int cmd = poll_cmd();
 
-    if (cmd == 's')
+    if (cmd == StreamCmd_StartCapture)
     {
       capture_buffer();
     }
-    else if (cmd == 'b')
+    else if (cmd == StreamCmd_DumpBuffer)
     {
       stream_response_begin(g_buffer_info.fs ? CaptureSpeed_Full : CaptureSpeed_Low);
       stream_buffer();
     }
-    else if (cmd == 'h' || cmd == 'i')
+    else if (cmd == StreamCmd_GetInfo)
     {
       stream_response_begin(g_capture_speed);
       stream_send_info();
     }
-    else if (cmd == 'e')
-      change_setting(&g_capture_speed, CaptureSpeedCount);
-    else if (cmd == 'g')
-      change_setting(&g_capture_trigger, CaptureTriggerCount);
-    else if (cmd == 'l')
-      change_setting(&g_capture_limit, CaptureLimitCount);
+    else if (cmd == StreamCmd_SetSpeedLow)
+      set_setting(&g_capture_speed, CaptureSpeed_Low);
+    else if (cmd == StreamCmd_SetSpeedFull)
+      set_setting(&g_capture_speed, CaptureSpeed_Full);
+    else if (cmd == StreamCmd_SetTriggerOn)
+      set_setting(&g_capture_trigger, CaptureTrigger_Enabled);
+    else if (cmd == StreamCmd_SetTriggerOff)
+      set_setting(&g_capture_trigger, CaptureTrigger_Disabled);
+    else if (cmd == StreamCmd_SetFoldOn)
+      set_setting(&g_stream_fold, StreamFold_Enabled);
+    else if (cmd == StreamCmd_SetFoldOff)
+      set_setting(&g_stream_fold, StreamFold_Disabled);
+    else if (cmd >= StreamCmd_SetLimitBase && cmd < StreamCmd_SetLimitBase + CaptureLimitCount)
+      set_setting(&g_capture_limit, cmd - StreamCmd_SetLimitBase);
   }
 }
 

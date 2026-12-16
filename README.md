@@ -105,11 +105,12 @@ non-root access to the VID/PID `6666:6610` device on Linux.
 
 ## Settings
 
-The following settings are supported (command bytes over bulk OUT):
+The following settings are supported (binary command bytes over bulk OUT):
 
-* Capture speed (`e`) -- Low / Full
-* Capture trigger (`g`) -- Enabled / Disabled
-* Capture limit (`l`) -- 100/200/500/1000/2000/5000/10000 packets / Unlimited
+* Capture speed (`0x81` Low / `0x82` Full)
+* Capture trigger (`0x83` Enabled / `0x84` Disabled)
+* Fold empty frames in stream (`0x85` Enabled / `0x86` Disabled, default Disabled)
+* Capture limit (`0x90..0x97`) -- 100/200/500/1000/2000/5000/10000 packets / Unlimited
 
 A frame is delimited by the SOF packet in the Full Speed mode or by a keep-alive signal in
 the Low Speed mode. Folding/display options are done on the PC side because the
@@ -117,12 +118,12 @@ device sends the raw packet stream.
 
 ## Commands
 
-The following single-byte commands are supported over the bulk OUT endpoint:
+The following single-byte binary commands are supported over the bulk OUT endpoint:
 
-* Print device/protocol info (`i` or `h`) -- returns a binary Info record
-* Display the current buffer (`b`) -- streams buffered records + Summary
-* Start capture (`s`) -- waits for trigger if enabled, captures, streams records + Summary
-* Stop capture (`p`) -- stops a pending trigger wait or an active capture
+* `0x01` (`GET_INFO`) -- returns a binary Info record
+* `0x02` (`START_CAPTURE`) -- waits for trigger if enabled, captures, streams records + Summary
+* `0x03` (`STOP_CAPTURE`) -- stops a pending trigger wait or an active capture
+* `0x04` (`DUMP_BUFFER`) -- streams buffered records + Summary
 
-See [doc/PROTOCOL.md](doc/PROTOCOL.md) for the binary record format, endpoint
-addresses and bandwidth considerations.
+See [doc/PROTOCOL.md](doc/PROTOCOL.md) for the protocol version 2 binary record
+format, endpoint addresses and bandwidth considerations.

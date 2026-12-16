@@ -15,18 +15,22 @@ a WinUSB/libusb driver (for example installed with Zadig) is needed.
 
 ## Commands
 
-Commands are single ASCII bytes written to the bulk OUT endpoint. Upper and lower
-case are accepted. There is no text output.
+Commands are single binary bytes written to the bulk OUT endpoint. There is no
+text output and no legacy ASCII command set (protocol version 2).
 
-| Command | Action |
-|---|---|
-| `s` | Start capture (waits for trigger if enabled, captures, then streams the buffer and a summary) |
-| `p` | Stop capture while waiting for trigger or while capturing |
-| `b` | Stream the current capture buffer and a summary |
-| `i` or `h` | Return device/protocol info |
-| `e` | Cycle capture speed (Low / Full) |
-| `g` | Cycle trigger setting (Enabled / Disabled) |
-| `l` | Cycle capture limit |
+| Byte | Command | Action |
+|---|---|---|
+| `0x01` | `GET_INFO` | Return device/protocol info |
+| `0x02` | `START_CAPTURE` | Start capture (waits for trigger if enabled, captures, then streams the buffer and a summary) |
+| `0x03` | `STOP_CAPTURE` | Stop capture while waiting for trigger or while capturing |
+| `0x04` | `DUMP_BUFFER` | Stream the current capture buffer and a summary |
+| `0x81` | `SET_SPEED_LOW` | Set Low Speed capture |
+| `0x82` | `SET_SPEED_FULL` | Set Full Speed capture |
+| `0x83` | `SET_TRIGGER_ON` | Enable trigger input |
+| `0x84` | `SET_TRIGGER_OFF` | Disable trigger input |
+| `0x85` | `SET_FOLD_ON` | Fold/suppress empty frames in the stream |
+| `0x86` | `SET_FOLD_OFF` | Send all frames (default) |
+| `0x90..0x97` | `SET_LIMIT` | Set capture limit enum (`0` = 100, ..., `6` = 10000, `7` = Unlimited) |
 
 Commands are processed in order. Do not issue another command until the current
 response has been read up to its terminating `Summary` or `Info` record.
@@ -36,12 +40,12 @@ response has been read up to its terminating `Summary` or `Info` record.
 Every command that produces output starts a response with four bytes:
 
 ```
-A5 5A 01 <speed>
+A5 5A 02 <speed>
 ```
 
 * `A5 5A` — response sync marker
-* `01` — protocol version
-* `<speed>` — `0` = Low Speed, `1` = Full Speed (for `b` dumps this is the speed of the captured buffer)
+* `02` — protocol version
+* `<speed>` — `0` = Low Speed, `1` = Full Speed (for `DUMP_BUFFER` this is the speed of the captured buffer)
 
 The response is a sequence of compact records. There is no per-record magic or
 checksum: USB bulk transfers already have link-level CRC and retry, and the
@@ -66,7 +70,8 @@ previous_time` as ULEB128. This normally fits in one byte for packet deltas belo
 | `0x01` | Low-Speed SOF / keep-alive | `time_delta` (ULEB128) |
 | `0x02` | Event | `event_code` (1 byte) |
 | `0x03` | Summary | 24-byte summary struct |
-| `0x04` | Info | 24-byte info struct |
+| `0x04` | Info | 28-byte info struct |
+| `0x05` | Folded frames | `frame_count` (ULEB128) |
 | `0x80..0x8F` | Packet, no errors | `time_delta`, optional `length`, payload |
 | `0xC0..0xCF` | Packet with errors | `time_delta`, `error_mask`, `length`, raw payload |
 
@@ -104,7 +109,10 @@ payload contains the original decoded USB packet bytes **after** SYNC and PID:
 * Handshake packets (`ACK`, `NAK`, `STALL`, `NYET`, `PRE/ERR`): 0 bytes, no
   explicit length field.
 * Data packets (`DATA0`, `DATA1`, `DATA2`, `MDATA`): `length` ULEB128 followed
-  by `length` bytes (payload data followed by the two CRC16 bytes).
+  by `length` payload data bytes. The two CRC16 bytes are **not transmitted**:
+  the device has already validated them (an error packet is sent instead if the
+  CRC is bad), and the PC receiver can recompute CRC-16/USB when reconstructing
+  raw wire bytes.
 
 The original raw packet can be reconstructed as:
 
@@ -130,27 +138,33 @@ raw bytes (length bytes)
 
 This preserves all bytes of malformed/truncated packets for debugging.
 
-### Info Struct (24 bytes)
+### Info Struct (28 bytes)
 
 ```
-u32 protocol_version   // 1
+u32 protocol_version   // 2
 u32 speed              // 0 = Low, 1 = Full
 u32 trigger            // 0 = Enabled, 1 = Disabled
 u32 limit              // capture-limit enum index
 u32 limit_packets      // actual packet limit (100000 for Unlimited)
 u32 buffer_size        // capture buffer size in bytes (232 * 1024)
+u32 fold               // 0 = Disabled, 1 = Enabled
 ```
 
 ### Summary Struct (24 bytes)
 
 ```
-u32 records   // total records in the stream (packets + resets + LS SOFs)
+u32 records   // total records in the capture buffer (packets + resets + LS SOFs)
 u32 errors
 u32 resets
 u32 frames    // FS SOF frames or LS frames
-u32 folded    // empty frames that could be folded (raw stream does not fold)
+u32 folded    // empty frames marked foldable
 u32 speed     // 0 = Low, 1 = Full
 ```
+
+When `SET_FOLD_ON` is active, records belonging to consecutive empty frames
+(IN/NAK-only frames with no errors) are replaced by `Folded` records containing
+the number of omitted frames. `records` in Summary still reports the total
+captured records in the buffer.
 
 ## Bandwidth Notes
 
@@ -162,12 +176,12 @@ bytes. The protocol therefore aims for near-1:1 size relative to decoded packets
 * No CDC/VCP tty stack, no interrupt endpoint, no line-coding/serial-state
   traffic.
 * A normal token record is 4 bytes (same as the raw token including SYNC), a
-  handshake is 2 bytes, and a 64-byte DATA packet is 69 bytes (3-byte overhead
-  plus the 66-byte data+CRC payload). The old text/PID/header format would have
-  added 12+ bytes to every packet.
+  handshake is 2 bytes, and a 64-byte DATA packet is 67 bytes (3-byte overhead
+  plus the 64-byte payload without redundant CRC16).
 * Timestamps are delta-coded with ULEB128, so handshake/token timestamps cost one
   byte in the common case.
 * The RP2040 captures into a 232 KB RAM buffer first, then streams the buffered
-  capture as fast as the host pulls it. Use trigger/limit for long captures; a
-  continuously saturated 12 Mbit/s bus cannot be streamed losslessly in real time
-  over a 12 Mbit/s device link without buffering or dropping.
+  capture as fast as the host pulls it. Use trigger/limit for long captures and
+  optionally enable empty-frame folding (`SET_FOLD_ON`) to cut idle/polling
+  traffic; a continuously saturated 12 Mbit/s bus cannot be streamed losslessly
+  in real time over a 12 Mbit/s device link without buffering or dropping.

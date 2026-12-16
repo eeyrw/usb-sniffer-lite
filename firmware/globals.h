@@ -50,6 +50,13 @@ enum
 
 enum
 {
+  StreamFold_Disabled,
+  StreamFold_Enabled,
+  StreamFoldCount,
+};
+
+enum
+{
   CaptureLimit_100,
   CaptureLimit_200,
   CaptureLimit_500,
@@ -68,6 +75,7 @@ extern buffer_info_t g_buffer_info;
 extern int g_capture_speed;
 extern int g_capture_trigger;
 extern int g_capture_limit;
+extern int g_stream_fold;
 
 /*- Prototypes --------------------------------------------------------------*/
 void set_error(bool error);

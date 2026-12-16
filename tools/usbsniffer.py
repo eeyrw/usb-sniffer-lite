@@ -14,7 +14,7 @@ EP_OUT = 0x02
 
 SYNC0 = 0xA5
 SYNC1 = 0x5A
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 DATA_PIDS = {3, 7, 11, 15}       # DATA0, DATA2, DATA1, MDATA
 TOKEN_PIDS = {1, 4, 5, 9, 13}    # OUT, PING, SOF, IN, SETUP
@@ -62,6 +62,35 @@ SPEED_NAMES = {0: "low", 1: "full"}
 TRIGGER_NAMES = {0: "enabled", 1: "disabled"}
 LIMIT_NAMES = ["100", "200", "500", "1000", "2000", "5000", "10000", "unlimited"]
 LIMIT_VALUES = [100, 200, 500, 1000, 2000, 5000, 10000, 100000]
+
+CMD_GET_INFO = 0x01
+CMD_START_CAPTURE = 0x02
+CMD_STOP_CAPTURE = 0x03
+CMD_DUMP_BUFFER = 0x04
+CMD_SET_SPEED = {0: 0x81, 1: 0x82}
+CMD_SET_TRIGGER = {0: 0x83, 1: 0x84}
+CMD_SET_FOLD = {0: 0x86, 1: 0x85}
+CMD_SET_LIMIT_BASE = 0x90
+
+
+def _make_crc16_table():
+    table = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0xA001) if (crc & 1) else (crc >> 1)
+        table.append(crc & 0xFFFF)
+    return table
+
+
+CRC16_USB_TABLE = _make_crc16_table()
+
+
+def crc16_usb(data):
+    crc = 0xFFFF
+    for b in data:
+        crc = CRC16_USB_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc
 
 
 class ProtocolError(Exception):
@@ -150,22 +179,28 @@ class StreamDecoder:
             del self.buf[:2]
             return {"type": "event", "event": event}
 
-        if tag in (0x03, 0x04):
+        if tag == 0x03:
             if len(self.buf) < 25:
                 return None
             values = struct.unpack_from("<6I", self.buf, 1)
             del self.buf[:25]
             self.expect_begin = True
-            if tag == 0x03:
-                return {
-                    "type": "summary",
-                    "records": values[0],
-                    "errors": values[1],
-                    "resets": values[2],
-                    "frames": values[3],
-                    "folded": values[4],
-                    "speed": values[5],
-                }
+            return {
+                "type": "summary",
+                "records": values[0],
+                "errors": values[1],
+                "resets": values[2],
+                "frames": values[3],
+                "folded": values[4],
+                "speed": values[5],
+            }
+
+        if tag == 0x04:
+            if len(self.buf) < 29:
+                return None
+            values = struct.unpack_from("<7I", self.buf, 1)
+            del self.buf[:29]
+            self.expect_begin = True
             return {
                 "type": "info",
                 "protocol_version": values[0],
@@ -174,7 +209,16 @@ class StreamDecoder:
                 "limit": values[3],
                 "limit_packets": values[4],
                 "buffer_size": values[5],
+                "fold": values[6],
             }
+
+        if tag == 0x05:
+            res = read_uleb128(self.buf, 1)
+            if res is None:
+                return None
+            frames, pos = res
+            del self.buf[:pos]
+            return {"type": "folded", "frames": frames}
 
         if not (tag & 0x80):
             raise ProtocolError(f"invalid record tag 0x{tag:02x}")
@@ -214,6 +258,12 @@ class StreamDecoder:
                 return None
             payload = bytes(self.buf[pos:pos + plen])
             pos += plen
+
+            if not is_error and pid in DATA_PIDS:
+                # DATA records omit the redundant CRC16; reconstruct it so
+                # downstream records contain the complete raw packet.
+                wire_crc = (~crc16_usb(payload)) & 0xffff
+                payload = payload + bytes((wire_crc & 0xff, wire_crc >> 8))
 
         raw = payload
         if not is_error:
@@ -299,6 +349,9 @@ def format_record(rec, show_begin=False):
         return f"{rec['timestamp_us']:10d} us : LS SOF"
     if typ == "event":
         return f"EVENT: {EVENT_NAMES.get(rec['event'], rec['event'])}"
+    if typ == "folded":
+        n = rec["frames"]
+        return f"   ... : Folded {n} frame" + ("" if n == 1 else "s")
     if typ == "info":
         limit_name = (LIMIT_NAMES[rec["limit"]]
                       if 0 <= rec["limit"] < len(LIMIT_NAMES) else str(rec["limit"]))
@@ -307,6 +360,7 @@ def format_record(rec, show_begin=False):
             f"speed={SPEED_NAMES.get(rec['speed'], rec['speed'])}, "
             f"trigger={TRIGGER_NAMES.get(rec['trigger'], rec['trigger'])}, "
             f"limit={limit_name} ({rec['limit_packets']} packets), "
+            f"fold={'enabled' if rec['fold'] else 'disabled'}, "
             f"buffer={rec['buffer_size']} bytes"
         )
     if typ == "summary":
@@ -328,13 +382,10 @@ def record_to_json(rec):
 
 def emit_record(rec, args, out_json):
     line = format_record(rec)
-    if args.no_print:
-        pass
-    elif line is not None:
-        print(line, flush=True)
+    if not args.no_print and line is not None:
+        sys.stdout.write(line + "\n")
     if out_json is not None:
         out_json.write(json.dumps(record_to_json(rec), sort_keys=True) + "\n")
-        out_json.flush()
 
 
 def parse_file(path, args):
@@ -401,7 +452,7 @@ def is_timeout(exc):
 
 
 def receive_response(dev, command, args, raw_file=None, out_json=None):
-    dev.write(EP_OUT, bytes((ord(command),)), timeout=1000)
+    dev.write(EP_OUT, bytes((command,)), timeout=1000)
     decoder = StreamDecoder()
     stopping = False
     stop_deadline = None
@@ -413,10 +464,10 @@ def receive_response(dev, command, args, raw_file=None, out_json=None):
             if not stopping:
                 stopping = True
                 stop_deadline = time.monotonic() + 5.0
-                if command == "s":
+                if command == CMD_START_CAPTURE:
                     print("\nStopping capture...", file=sys.stderr)
                     try:
-                        dev.write(EP_OUT, b"p", timeout=1000)
+                        dev.write(EP_OUT, bytes((CMD_STOP_CAPTURE,)), timeout=1000)
                     except Exception:
                         pass
                 else:
@@ -442,9 +493,8 @@ def receive_response(dev, command, args, raw_file=None, out_json=None):
     return
 
 
-def read_info(dev, args, out_json=None, emit=True):
+def receive_info(dev, args, out_json=None, emit=True):
     decoder = StreamDecoder()
-    dev.write(EP_OUT, b"i", timeout=1000)
     while True:
         try:
             data = bytes(dev.read(EP_IN, 4096, timeout=500))
@@ -461,6 +511,11 @@ def read_info(dev, args, out_json=None, emit=True):
                 return rec
 
 
+def read_info(dev, args, out_json=None, emit=True):
+    dev.write(EP_OUT, bytes((CMD_GET_INFO,)), timeout=1000)
+    return receive_info(dev, args, out_json, emit)
+
+
 def set_settings(dev, args, out_json=None):
     info = read_info(dev, args, out_json, emit=False)
     if info is None:
@@ -468,37 +523,26 @@ def set_settings(dev, args, out_json=None):
 
     targets = []
     if args.speed is not None:
-        targets.append(("e", "speed", {"low": 0, "full": 1}[args.speed]))
+        desired = {"low": 0, "full": 1}[args.speed]
+        targets.append((CMD_SET_SPEED[desired], "speed", desired))
     if args.trigger is not None:
-        targets.append(("g", "trigger", {"enabled": 0, "disabled": 1}[args.trigger]))
+        desired = {"enabled": 0, "disabled": 1}[args.trigger]
+        targets.append((CMD_SET_TRIGGER[desired], "trigger", desired))
+    if args.fold is not None:
+        desired = {"disabled": 0, "enabled": 1}[args.fold]
+        targets.append((CMD_SET_FOLD[desired], "fold", desired))
     if args.limit is not None:
-        targets.append(("l", "limit", LIMIT_NAMES.index(str(args.limit))))
+        desired = LIMIT_NAMES.index(str(args.limit))
+        targets.append((CMD_SET_LIMIT_BASE + desired, "limit", desired))
 
     for cmd, field, wanted in targets:
-        for _ in range(8):
-            if info[field] == wanted:
-                break
-            dev.write(EP_OUT, bytes((ord(cmd),)), timeout=1000)
-            decoder = StreamDecoder()
-            while True:
-                try:
-                    data = bytes(dev.read(EP_IN, 4096, timeout=500))
-                except Exception as e:
-                    if is_timeout(e):
-                        continue
-                    raise
-                if not data:
-                    continue
-                done = False
-                for rec in decoder.feed(data):
-                    if rec["type"] == "info":
-                        info = rec
-                        done = True
-                        break
-                if done:
-                    break
+        if info[field] == wanted:
+            continue
+        dev.write(EP_OUT, bytes((cmd,)), timeout=1000)
+        info = receive_info(dev, args, out_json, emit=False)
         if info[field] != wanted:
             raise SystemExit(f"failed to set {field} to {wanted}")
+
     emit_record(info, args, out_json)
 
 
@@ -508,8 +552,8 @@ def run_device_command(args):
     out_json = open(args.json, "w", encoding="utf-8") if args.json else None
     try:
         if args.cmd in ("capture", "dump"):
-            receive_response(dev, "s" if args.cmd == "capture" else "b",
-                             args, raw_file, out_json)
+            cmd = CMD_START_CAPTURE if args.cmd == "capture" else CMD_DUMP_BUFFER
+            receive_response(dev, cmd, args, raw_file, out_json)
         elif args.cmd == "info":
             read_info(dev, args, out_json)
         elif args.cmd == "set":
@@ -544,6 +588,7 @@ def build_parser():
     sp = sub.add_parser("set", help="change capture settings")
     sp.add_argument("--speed", choices=("low", "full"))
     sp.add_argument("--trigger", choices=("enabled", "disabled"))
+    sp.add_argument("--fold", choices=("enabled", "disabled"))
     sp.add_argument("--limit", choices=LIMIT_NAMES)
     add_common_opts(sp)
 

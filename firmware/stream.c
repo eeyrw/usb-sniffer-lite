@@ -79,6 +79,7 @@ void stream_send_info(void)
   info.limit            = g_capture_limit;
   info.limit_packets    = capture_limit_value();
   info.buffer_size      = BUFFER_SIZE * sizeof(uint32_t);
+  info.fold             = g_stream_fold;
 
   stream_putc(StreamTag_Info);
   stream_write(&info, sizeof(info));
@@ -149,12 +150,47 @@ static void stream_packet(uint32_t flags, uint32_t time, uint8_t *data, uint32_t
   }
   else
   {
-    // Normal payload omits SYNC (from response speed) and PID (from tag).
+    // Normal payload omits SYNC (from response speed), PID (from tag), and
+    // for DATA packets the redundant CRC16 (recomputed by the receiver).
     if (stream_is_data_pid(pid))
-      stream_put_uleb128(size >= 2 ? size - 2 : 0);
+    {
+      uint32_t data_size = size >= 4 ? size - 4 : 0;
 
-    if (size > 2)
+      stream_put_uleb128(data_size);
+      stream_write(data + 2, data_size);
+    }
+    else if (size > 2)
+    {
       stream_write(data + 2, size - 2);
+    }
+  }
+}
+
+//-----------------------------------------------------------------------------
+static bool stream_record_is_sof(uint32_t flags, uint8_t *data, uint32_t size)
+{
+  if (flags & CAPTURE_LS_SOF)
+    return true;
+
+  return size >= 2 && (data[1] & 0x0f) == Pid_Sof;
+}
+
+//-----------------------------------------------------------------------------
+static void stream_emit_record(uint32_t flags, uint32_t time, uint8_t *data, uint32_t size)
+{
+  if (flags & CAPTURE_RESET)
+  {
+    stream_putc(StreamTag_Reset);
+    stream_put_time(time);
+  }
+  else if (flags & CAPTURE_LS_SOF)
+  {
+    stream_putc(StreamTag_LsSof);
+    stream_put_time(time);
+  }
+  else
+  {
+    stream_packet(flags, time, data, size);
   }
 }
 
@@ -162,6 +198,8 @@ static void stream_packet(uint32_t flags, uint32_t time, uint8_t *data, uint32_t
 void stream_buffer(void)
 {
   int ptr = 0;
+  bool folding = false;
+  int fold_count = 0;
 
   for (int i = 0; i < g_buffer_info.count; i++)
   {
@@ -169,23 +207,44 @@ void stream_buffer(void)
     uint32_t time  = g_buffer[ptr+1];
     uint32_t size  = flags & CAPTURE_SIZE_MASK;
     uint8_t *data  = (uint8_t *)&g_buffer[ptr+2];
-
-    if (flags & CAPTURE_RESET)
-    {
-      stream_putc(StreamTag_Reset);
-      stream_put_time(time);
-    }
-    else if (flags & CAPTURE_LS_SOF)
-    {
-      stream_putc(StreamTag_LsSof);
-      stream_put_time(time);
-    }
-    else
-    {
-      stream_packet(flags, time, data, size);
-    }
+    bool sof = stream_record_is_sof(flags, data, size);
 
     ptr += 2 + ((size + 3) / 4);
+
+    if (g_stream_fold == StreamFold_Enabled)
+    {
+      if (folding)
+      {
+        if (!sof)
+          continue;
+
+        if (flags & CAPTURE_MAY_FOLD)
+        {
+          fold_count++;
+          continue;
+        }
+
+        stream_putc(StreamTag_Folded);
+        stream_put_uleb128(fold_count);
+        fold_count = 0;
+        folding = false;
+      }
+
+      if (sof && (flags & CAPTURE_MAY_FOLD))
+      {
+        folding = true;
+        fold_count = 1;
+        continue;
+      }
+    }
+
+    stream_emit_record(flags, time, data, size);
+  }
+
+  if (folding && fold_count)
+  {
+    stream_putc(StreamTag_Folded);
+    stream_put_uleb128(fold_count);
   }
 
   stream_send_summary();
