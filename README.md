@@ -81,6 +81,26 @@ Schematics and Gerber files are available in the [hardware](hardware/) directory
 
 ![USB Sniffer Lite PCB](doc/usb-sniffer-lite.jpg)
 
+## PC-side receiver
+
+A Python receiver/decoder is included in [`tools/usbsniffer.py`](tools/usbsniffer.py):
+
+```sh
+pip install pyusb
+sudo cp tools/99-usb-sniffer-lite.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+
+python3 tools/usbsniffer.py info
+python3 tools/usbsniffer.py set --speed full --trigger disabled --limit 1000
+python3 tools/usbsniffer.py capture --raw capture.raw --json capture.jsonl
+python3 tools/usbsniffer.py dump --raw dump.raw
+python3 tools/usbsniffer.py parse capture.raw
+```
+
+See [`tools/README.md`](tools/README.md) for details. The udev rule gives
+non-root access to the VID/PID `6666:6610` device on Linux.
+
 ## Settings
 
 The following settings are supported (command bytes over bulk OUT):

@@ -1,0 +1,43 @@
+# PC-side receiver
+
+`usbsniffer.py` talks to the USB Sniffer Lite vendor device (VID `0x6666`,
+PID `0x6610`) over bulk endpoints `0x81` IN and `0x02` OUT, decodes the binary
+stream described in [../doc/PROTOCOL.md](../doc/PROTOCOL.md), and can save the
+raw protocol stream or decoded JSON lines for further analysis.
+
+## Install dependencies and udev rule
+
+```sh
+pip install pyusb
+sudo cp tools/99-usb-sniffer-lite.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
+
+On Windows install a WinUSB/libusb driver for the device (for example with
+Zadig).
+
+## Usage
+
+```sh
+# Query device settings
+python3 tools/usbsniffer.py info
+
+# Configure speed/trigger/limit
+python3 tools/usbsniffer.py set --speed full --trigger disabled --limit 1000
+
+# Start a capture, print decoded packets, save raw stream and JSONL
+python3 tools/usbsniffer.py capture --raw capture.raw --json capture.jsonl
+
+# Dump the current capture buffer
+python3 tools/usbsniffer.py dump --raw dump.raw
+
+# Decode a previously saved raw protocol stream
+python3 tools/usbsniffer.py parse capture.raw
+
+# Only save decoded JSON lines
+python3 tools/usbsniffer.py dump --json dump.jsonl --no-print
+```
+
+Press `Ctrl+C` during `capture` to send the stop command (`p`) and drain the
+ending summary from the device.

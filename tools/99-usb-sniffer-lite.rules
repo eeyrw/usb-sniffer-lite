@@ -1,0 +1,2 @@
+# USB Sniffer Lite (RP2040) vendor-specific device
+SUBSYSTEM=="usb", ATTR{idVendor}=="6666", ATTR{idProduct}=="6610", MODE="0666", TAG+="uaccess"
